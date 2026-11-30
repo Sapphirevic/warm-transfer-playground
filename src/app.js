@@ -429,6 +429,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       cueQueue: [], //                     cues to Iris waiting for a pause (see queueCue)
       cueGapTimer: null,
       cueMaxTimer: null,
+      cueMaxReached: false, //             the maximum wait ran out while Iris was talking: send the moment she stops
       pendingHandover: null, //            set while waiting for Iris to finish a sentence (handOver)
       handoverReplyTimer: null, //         waiting for Iris to be asked to hand over / to start her line (D33, D34)
       handoverTimer: null,
@@ -698,8 +699,9 @@ function createApp({ config, client, registerCall, conversations = null, logger 
   // Cues to Iris wait for a pause (decision.md D23). Played while someone is talking, a cue
   // is lost in the caller's speech (and delays Iris's reply) or cuts Iris off mid-sentence.
   // A cue is sent once nobody has been talking for CUE_QUIET_GAP_MS, or after CUE_MAX_WAIT_MS
-  // at the latest. onDone(sent) runs when it has been sent, or skipped because Iris is not in
-  // the room; it is not called for a cue dropped because the call moved on.
+  // at the latest (D36: never while Iris herself is mid-sentence, she is waited for, up to
+  // twice the maximum). onDone(sent) runs when it has been sent, or skipped because Iris is
+  // not in the room; it is not called for a cue dropped because the call moved on.
   function queueCue(residentCallSid, query, text, onDone) {
     const resident = residentCalls.get(residentCallSid);
     if (!resident || resident.ended) return;
@@ -712,8 +714,9 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     const resident = residentCalls.get(residentCallSid);
     if (!resident || resident.ended || !resident.cueQueue.length) return;
     if (!resident.cueMaxTimer) {
-      resident.cueMaxTimer = setTimeout(() => sendNextCue(residentCallSid, 'waited the maximum time'), config.cueMaxWaitMs);
+      resident.cueMaxTimer = setTimeout(() => cueMaxWaitReached(residentCallSid), config.cueMaxWaitMs);
     }
+    if (resident.cueMaxReached && !irisIsTalking(resident)) return sendNextCue(residentCallSid, 'waited the maximum time');
     clearTimeout(resident.cueGapTimer);
     resident.cueGapTimer = null;
     if (resident.speaking.size) return; // a speech-stop event calls this again
@@ -723,6 +726,23 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     }, config.cueQuietGapMs);
   }
 
+  function irisIsTalking(resident) {
+    return Boolean(resident.agent.callSid && resident.speaking.has(resident.agent.callSid));
+  }
+
+  // The maximum wait ran out. A cue played over Iris cuts her off mid-sentence (call 2026-11-30
+  // 14:58, "No, please don't" to "should I jump?", D36), so if she is talking it waits for her
+  // to stop (the speech-stop event calls pumpCues), with a ceiling in case that event is lost.
+  function cueMaxWaitReached(residentCallSid) {
+    const resident = residentCalls.get(residentCallSid);
+    if (!resident) return;
+    resident.cueMaxTimer = null;
+    if (!irisIsTalking(resident)) return sendNextCue(residentCallSid, 'waited the maximum time');
+    log(`CUE maximum wait reached but Iris is talking: sending the moment she stops (at most ${config.cueMaxWaitMs / 1000}s more)`);
+    resident.cueMaxReached = true;
+    resident.cueMaxTimer = setTimeout(() => sendNextCue(residentCallSid, 'waited the ceiling for Iris to stop'), config.cueMaxWaitMs);
+  }
+
   function sendNextCue(residentCallSid, why) {
     const resident = residentCalls.get(residentCallSid);
     if (!resident) return;
@@ -730,6 +750,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     clearTimeout(resident.cueMaxTimer);
     resident.cueGapTimer = null;
     resident.cueMaxTimer = null;
+    resident.cueMaxReached = false;
     const cue = resident.cueQueue.shift();
     if (!cue || resident.ended) return;
     const waited = ((Date.now() - cue.queuedAt) / 1000).toFixed(1);
@@ -753,6 +774,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     clearTimeout(resident.cueMaxTimer);
     resident.cueGapTimer = null;
     resident.cueMaxTimer = null;
+    resident.cueMaxReached = false;
     const kept = resident.cueQueue.filter(keep);
     const dropped = resident.cueQueue.length - kept.length;
     if (dropped) log(`CUE dropped ${dropped} waiting cue(s) (${why})`);
@@ -985,6 +1007,8 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       if (config.holdDelayMs !== null) scheduleHold(t, config.holdResumeMs);
     });
 
+    update.sendAudioCue = sendAudioCue;
+
     // With hold music the resident cannot hear Iris until she is unmuted, so the cue goes now.
     if (config.holdDelayMs !== null) return sendAudioCue();
 
@@ -1163,9 +1187,19 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     if (!resident || resident.ended) return;
     const { agent } = resident;
     if (agent.state === 'in' && agent.callSid) {
-      // Any technician update still waiting is out of date now. Then the cue (after a
+      // A "did not pick up" update Iris has not been given yet is still owed to the resident
+      // (D36: on call 2026-11-30 14:58 technician 2's update was dropped when technician 3 failed
+      // 10 s later). Waiting audio cues stay queued, and updates still on their fallback timer
+      // are queued now, so they go out in order before "no technician". Then the cue (after a
       // pause), and with it music off and Iris's voice back on.
-      dropCues(t.residentCallSid, 'search over: no technician');
+      dropCues(t.residentCallSid, 'search over: no technician', (cue) => cue.query.startsWith('kind=tech-update'));
+      for (const u of t.residentUpdates) {
+        if (u.cuedAt || !u.fallbackTimer) continue;
+        clearTimeout(u.fallbackTimer);
+        u.fallbackTimer = null;
+        log(`UPDATE technician ${u.tech + 1}: the search ended before Iris was told, so the audio cue goes out before "no technician"`);
+        u.sendAudioCue();
+      }
       queueCue(t.residentCallSid, 'kind=unavailable', ANNOUNCEMENTS.unavailable, () => {
         setAgentMuted(t.residentCallSid, false, 'no technician available');
         endHold(t, 'no technician available');

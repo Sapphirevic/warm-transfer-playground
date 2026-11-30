@@ -102,7 +102,7 @@ function loadConfig(env = process.env) {
     // Cues to Iris wait for nobody to be talking for this long (D23)...
     cueQuietGapMs: Number(env.CUE_QUIET_GAP_MS) >= 0 && env.CUE_QUIET_GAP_MS !== undefined && env.CUE_QUIET_GAP_MS !== '' ? Number(env.CUE_QUIET_GAP_MS) : 700,
     // ...but never longer than this before they are sent anyway.
-    cueMaxWaitMs: Number(env.CUE_MAX_WAIT_MS) > 0 ? Number(env.CUE_MAX_WAIT_MS) : 8000,
+    cueMaxWaitMs: Number(env.CUE_MAX_WAIT_MS) > 0 ? Number(env.CUE_MAX_WAIT_MS) : 20000,
     // When a technician joins, they wait on hold until Iris has finished talking (D30). This is
     // only a safety net in case Twilio never reports that she stopped.
     handoverMaxWaitMs: Number(env.HANDOVER_MAX_WAIT_MS) > 0 ? Number(env.HANDOVER_MAX_WAIT_MS) : 30000,

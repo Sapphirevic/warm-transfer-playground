@@ -16,6 +16,24 @@ Update it whenever a design choice is made or changed, and in the same commit as
 
 ## Decisions
 
+### 2026-11-30 - cues no longer cut Iris off, and no "did not pick up" update is dropped (v0.15.1)
+
+**D36. `CUE_MAX_WAIT_MS` is 20 s (was 8 s), and the maximum wait never fires while Iris herself is talking. A "did not pick up" update still waiting when the search ends is announced before "no technician" instead of being dropped.**
+
+Found on call `CAaf3d…2a2e` (2026-11-30, 14:56, no hold music, tools newly pointed at the current tunnel):
+- **The cue cut Iris off on a safety question.** The resident said "…no exit unless I jump. Do you think I should jump?" (ElevenLabs 83 s). Twilio reported the resident talking continuously from 14:58:07.5 to 14:58:16.2, so the 0.7 s quiet gap never came. The cue "No technician is available right now." went out at the 8 s maximum (14:58:13.7), 0.8 s before Iris began answering. ElevenLabs marks her turn "No, please..." as INTERRUPTED (89 s), the cue arrives as a caller line at 90 s, and she moved on to "Sorry, no technician is available right now. Can I take a message?" without coming back to the jump question. This is the same failure D23 recorded on 2026-11-26 ("cut her off mid-way through safety advice"); D23 noted "the rule needs tuning next".
+- **Technician 2's update was lost.** Technician 2 (`+233111111111`, a number that fails with SIP 404) failed at 14:57:55.9. Iris was in a 14 s reply and made no `update_transfer` call, so after the 8 s fallback the audio cue waited for a pause. Technician 3 failed 10 s later and `noTechnician` dropped the waiting cue ("search over"). The README's own test 10 expects "an update after each technician except the last".
+
+Fix:
+- `CUE_MAX_WAIT_MS` default 8000 -> 20000. Replay of this call's speech events: the old rule sends at 14:58:13.722 (real log: 13.728), the new rule at 14:58:18.652, after Iris finished (17.955) and both were quiet.
+- If the maximum wait runs out while Iris is talking, the cue waits for her speech-stop (and for a ceiling of one more `CUE_MAX_WAIT_MS` in case that event is lost). The resident still talking does not hold it then. Log: `CUE maximum wait reached but Iris is talking`.
+- `noTechnician` keeps waiting `tech-update` cues and queues updates still on their `UPDATE_FALLBACK_MS` timer, so they go out in order before "no technician". The last technician still gets no update. An update is still dropped when a technician joins.
+
+Trade-off: "No technician is available right now" can now take up to 20 s to reach Iris on a call where nobody stops talking. She keeps troubleshooting meanwhile. If `CUE_MAX_WAIT_MS` is set in `.env`, that value still applies.
+Not changed: Iris's prompt. When the update arrives just before "no technician", she may fold both into one sentence.
+
+Checks: (1) `npm test` 103 tests, 3 new and 1 changed; the new ones fail without the fix, (2) replay of the call's speech events against the old and new rule (old matches the real log to 6 ms), (3) ElevenLabs transcript of the call read through the API (interrupted turn at 89 s, no update about technician 2). Not yet heard on a call.
+
 ### 2026-11-26 - Iris keeps the thread after "technician did not pick up"; no repeated announcement (v0.13.1–v0.14.2)
 
 **D35. The "technician did not pick up" news tells Iris to respond to the caller's last answer first, give the news in one sentence, then continue exactly where she left off. The `request_transfer` reply no longer asks her to announce the search a second time.**
@@ -663,3 +681,4 @@ The tested prompt is in the README (Setup, step 4). It adds one exception to the
 | 2026-11-26 | D35 also for the spoken cue (request_transfer reply explains it the same way) | (1) `npm test` once, (2) call 18:14 (CA9eb7…3a09): cue path used after 8 s, Iris said "let's keep going" over "I have my plunger now" | 99/99 (server only). Not yet heard on a call |
 | 2026-11-27 | Code cleanup (no behaviour change): handover block restructured, stale names and comments fixed, unused brief field removed, .env.example handover settings | `npm test` once | 99/99 pass |
 | 2026-11-27 | Report download: one standalone HTML file with the audio embedded (button on the report page, `/reports/<sid>/download`) | `npm test` once, includes a new download test | 100/100 pass |
+| 2026-11-30 | D36 cues never cut Iris off; no update dropped at "no technician" | (1) `npm test` once + the 9 cue tests again after fixing one assertion, (2) replay of call CAaf3d…2a2e's speech events, old vs new rule, (3) ElevenLabs transcript of that call | 103/103 pass (server only). Old rule sends at 13.722 (log 13.728); new at 18.652, after Iris finished. Not yet heard on a call |

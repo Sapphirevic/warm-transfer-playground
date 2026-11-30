@@ -39,11 +39,11 @@ When technician N does not take the call and technician N+1 is about to be calle
 
 **Without hold music, updates normally reach Iris as text, not audio (D26).** When a technician does not pick up, the next one is dialled at once and the news waits for Iris's next `update_transfer` call. Its reply then says, for example, "Technician 1 did not pick up. Technician 2 is being called now. First respond to what the caller just said… then tell them in one short sentence… then continue the troubleshooting exactly where you left off" (D35). Iris works it into her next reply, so nothing is played over anyone and she keeps the thread of the conversation. The `request_transfer` reply explains the spoken cue the same way. If she makes no `update_transfer` call within `UPDATE_FALLBACK_MS` (8 s), the audio cue below is used instead. The report's `delivered_via` says which way each update went (`tool reply` or `audio cue`).
 
-**Cues wait for a pause.** Twilio reports when each person on the call starts and stops talking (the conference's `speaker` events). A cue to Iris, either a technician update or "No technician is available right now", is held until **nobody has been talking for 0.7 s** (`CUE_QUIET_GAP_MS`), or **8 s** at the latest (`CUE_MAX_WAIT_MS`).
-- It never cuts Iris off mid-sentence.
+**Cues wait for a pause.** Twilio reports when each person on the call starts and stops talking (the conference's `speaker` events). A cue to Iris, either a technician update or "No technician is available right now", is held until **nobody has been talking for 0.7 s** (`CUE_QUIET_GAP_MS`), or **20 s** at the latest (`CUE_MAX_WAIT_MS`). If the 20 s run out while Iris is talking, the cue still waits for her to stop (D36).
+- It never cuts Iris off mid-sentence. On a real call (2026-11-30, 14:58) an 8 s maximum put "No technician is available right now" over Iris's answer to "should I jump?".
 - It never collides with the resident's speech. On a real call (2026-11-26, 14:20) a cue played over the resident was lost and delayed Iris's reply by about 10 s.
 - The next technician is still dialled at once. Only the announcement waits.
-- An update still waiting when a technician joins, or when the search ends, is dropped rather than announced late.
+- An update still waiting when a technician joins is dropped rather than announced late. When the search ends with nobody available, a waiting update is still announced, just before "No technician is available right now" (D36).
 - The log shows `CUE waiting for a pause…`, then `CUE ready after N.Ns (pause)`.
 - The report records `cued_at` and `waited_for_pause_seconds` for each update.
 

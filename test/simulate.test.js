@@ -1751,6 +1751,39 @@ test('cue pause: if the talking never stops, the cue plays after the maximum wai
   assert.ok(s.logs.some((line) => line.includes('(waited the maximum time)')));
 });
 
+test('cue pause: when the maximum wait runs out while Iris is talking, the cue waits for her to stop even if the resident is still talking (D36)', async (t) => {
+  const s = await setup({ techNumbers: ['+15550000001', '+15550000002', '+15550000003'], cueQuietGapMs: 40, cueMaxWaitMs: 150 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  const iris = s.agentLegs[0].callSid;
+  await s.room('participant-speech-start', { CallSid: RESIDENT });
+  await s.room('participant-speech-start', { CallSid: iris }); // Iris answers "should I jump?"
+
+  await s.tech(0).status('busy');
+  await pause(260);
+  assert.deepEqual(s.agentCues, [], 'not played over Iris even though the maximum wait is over');
+  assert.ok(s.logs.some((line) => line.includes('CUE maximum wait reached but Iris is talking')));
+
+  await s.room('participant-speech-stop', { CallSid: iris }); // she finishes; the resident is still talking
+  await pause(100);
+  assert.deepEqual(cueKinds(s), ['tech-update'], 'sent the moment Iris stopped');
+  assert.ok(s.logs.some((line) => line.includes('(waited the maximum time)')));
+});
+
+test('cue pause: if Iris never seems to stop talking (lost speech-stop event), the cue still goes out after a ceiling (D36)', async (t) => {
+  const s = await setup({ techNumbers: ['+15550000001', '+15550000002', '+15550000003'], cueQuietGapMs: 40, cueMaxWaitMs: 100 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.room('participant-speech-start', { CallSid: s.agentLegs[0].callSid });
+
+  await s.tech(0).status('busy');
+  await pause(150);
+  assert.deepEqual(s.agentCues, [], 'past the maximum wait, still waiting for Iris');
+  await pause(200);
+  assert.deepEqual(cueKinds(s), ['tech-update']);
+  assert.ok(s.logs.some((line) => line.includes('waited the ceiling for Iris to stop')));
+});
+
 test('cue pause: an update still waiting when a technician joins is dropped, never announced', async (t) => {
   const s = await setup({ techNumbers: ['+15550000001', '+15550000002', '+15550000003'], cueQuietGapMs: 40, cueMaxWaitMs: 5000 });
   t.after(s.close);
@@ -1765,19 +1798,33 @@ test('cue pause: an update still waiting when a technician joins is dropped, nev
   assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined'], 'only the handoff; Iris was quiet, so nothing waits for the resident');
 });
 
-test('cue pause: "no technician" waits for a pause too, replaces a waiting update, and talking events stay out of the log', async (t) => {
+test('cue pause: "no technician" waits for a pause too, and a waiting update is still announced before it (D36)', async (t) => {
   const s = await setup({ cueQuietGapMs: 40, cueMaxWaitMs: 5000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   await s.room('participant-speech-start', { CallSid: RESIDENT });
   await s.tech(0).status('no-answer'); // update waits
-  await s.tech(1).status('no-answer'); // the last one: the waiting update is now out of date
+  await s.tech(1).status('no-answer'); // the last one: no update for it, but technician 1's is still owed
   await pause(80);
   assert.deepEqual(s.agentCues, []);
   await s.room('participant-speech-stop', { CallSid: RESIDENT });
-  await pause(100);
-  assert.deepEqual(cueKinds(s), ['unavailable'], 'only "No technician is available"');
+  await pause(300);
+  assert.deepEqual(cueKinds(s), ['tech-update', 'unavailable'], 'technician 1 first, then "No technician is available", in that order');
+  assert.equal(s.report().resident_updates.length, 1, 'no update for the last technician');
   assert.equal(s.logs.filter((line) => line.includes('participant-speech')).length, 0, 'talking events are not logged as webhooks');
+});
+
+test('cue pause: an update still on its fallback timer when the search ends is announced before "no technician" (D36)', async (t) => {
+  const s = await setup({ cueQuietGapMs: 40, cueMaxWaitMs: 5000, updateFallbackMs: 10000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.tech(0).status('no-answer'); // Iris has not called update_transfer: the news is waiting on the fallback timer
+  assert.deepEqual(s.agentCues, []);
+  await s.tech(1).status('no-answer'); // the last one
+  await pause(300);
+  assert.deepEqual(cueKinds(s), ['tech-update', 'unavailable']);
+  assert.ok(s.logs.some((line) => line.includes('the search ended before Iris was told')));
+  assert.equal(s.report().resident_updates[0].delivered_via, 'audio cue');
 });
 
 test('cue pause: each talking start/stop is logged as one SPEECH line naming who', async (t) => {
