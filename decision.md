@@ -16,6 +16,14 @@ Update it whenever a design choice is made or changed, and in the same commit as
 
 ## Decisions
 
+### 2026-11-30 - progress notes only report advice already given (v0.15.2)
+
+**D37. The `update_transfer` description, its `progress` parameter and the agent prompt now say: only advice already given to the caller, never advice about to be given.**
+
+Found on call `CAff0b…3627d` (15:10): Iris sent "…advised to avoid forcing it and keep the door unlocked while waiting" at 15:10:59.9 (ElevenLabs 47 s), but gave that advice to the caller at about 52 s (Twilio's live transcript of her leg, 15:11:14.9; speech began 15:11:05.5). The technician heard the advice in the brief before the resident did. Server log, ElevenLabs transcript and Twilio live transcript agree.
+
+Applied on ElevenLabs through the API (main branch, agent version `agtvrsn_6401…` -> `agtvrsn_8801…`): only those three strings changed; the model, tool list and first message are unchanged. The previous prompt is backed up in the session scratchpad, not in the repo. Not yet heard on a call.
+
 ### 2026-11-30 - cues no longer cut Iris off, and no "did not pick up" update is dropped (v0.15.1)
 
 **D36. `CUE_MAX_WAIT_MS` is 20 s (was 8 s), and the maximum wait never fires while Iris herself is talking. A "did not pick up" update still waiting when the search ends is announced before "no technician" instead of being dropped.**

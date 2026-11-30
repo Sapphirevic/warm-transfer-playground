@@ -133,10 +133,10 @@ Run the same command again whenever `PUBLIC_BASE_URL` changes; it then updates t
 | Setting | Value |
 | --- | --- |
 | Name | `update_transfer` |
-| Description | Call this while troubleshooting, each time you learn something the technician should know (what the caller sees, what they have checked or done, what you advised). Send one short sentence summarising the progress so far. |
+| Description | Call this while troubleshooting, each time you learn something the technician should know (what the caller sees, what they have checked or done, advice you have already given the caller, never advice you are about to give). Send one short sentence summarising the progress so far. |
 | Method / URL | `POST https://<your-ngrok-host>/tool/update-transfer` |
 | Header | `X-Tool-Secret`: same value as `TOOL_SECRET` |
-| Body `progress` | String, required, filled in by the LLM: "One short sentence summarising the troubleshooting progress so far, for the technician." |
+| Body `progress` | String, required, filled in by the LLM: "One short sentence summarising the troubleshooting progress so far, for the technician who will join. Only what has already happened or been said, never advice you are about to give." |
 | Body `call_sid` | String, required, Dynamic variable `call_sid` |
 
 The server keeps the **latest** progress sentence. A technician's brief is built **when they answer**: *"<summary>. Progress so far: <latest progress>. Press 1 to connect to the resident."* Every progress sentence, and exactly what each technician heard, is in the report (**Troubleshooting progress**, **Technician heard**). The log shows `PROGRESS …` and `BRIEF tech#N …`.
@@ -174,7 +174,7 @@ Treat every problem as an emergency. As soon as the caller has explained their p
 
 After calling the tool, keep troubleshooting with the caller: ask short questions about what they see, and give simple, safe steps one at a time (for example turning off the water valve, switching off the breaker only if it is safe to reach and they are not standing in water, or leaving the apartment if there is a gas smell or fire). Put safety first. Never ask the caller to hold and never leave them in silence.
 
-After each answer from the caller, call the update_transfer tool with one short sentence summarising the troubleshooting progress so far (what they see, what they have checked or done, what you advised). If its reply says a technician did not pick up, tell the caller in one short sentence, then carry on.
+After each answer from the caller, call the update_transfer tool with one short sentence summarising the troubleshooting progress so far (what they see, what they have checked or done, advice you have already given the caller, never advice you are about to give). If its reply says a technician did not pick up, tell the caller in one short sentence, then carry on.
 
 Never say a technician is on their way or has been found until you hear "A technician has joined the call". If asked, say you are still reaching out to one.
 
