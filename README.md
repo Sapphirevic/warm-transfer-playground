@@ -351,6 +351,18 @@ How it is done: the resident is already in a conference with Iris, so the confer
 
 One thing to check in ElevenLabs: while the resident is on hold, Iris hears silence. If the agent is set to end the call after a period of silence, that could drop her during a long search. She would be brought back with the fallback line if no technician is found, but it is simpler to leave that setting off or longer than your ring time for all technicians.
 
+## Twilio's voice
+
+Twilio speaks the technician brief, "Press 1 to connect to the resident.", "Connecting you to the resident.", "One moment please." and the fallback room announcement. Iris's own voice is set in ElevenLabs, not here.
+
+These lines use `TWILIO_SAY_VOICE` (default `Polly.Joanna-Generative`) and `TWILIO_SAY_LANGUAGE` (default `en-US`). Twilio's generative voices are a public beta ("third-party voices might change without prior notice"). The startup line `Twilio voice :` shows what is in use. To hear a voice before a real call:
+
+```powershell
+node scripts/try-voice.js +233XXXXXXXXX Polly.Amy-Generative en-GB
+```
+
+Voices Twilio lists for English: Polly generative `Polly.Joanna-Generative`, `Polly.Matthew-Generative`, `Polly.Ruth-Generative`, `Polly.Stephen-Generative`, `Polly.Danielle-Generative`, `Polly.Tiffany-Generative` (en-US), `Polly.Amy-Generative` (en-GB), `Polly.Olivia-Generative` (en-AU), `Polly.Kajal-Generative` (en-IN), `Polly.Ayanda-Generative` (en-ZA); Google `Google.en-US-Chirp3-HD-Aoede`, `-Kore`, `-Leda`, `-Zephyr` (female) and `-Charon`, `-Fenrir`, `-Orus`, `-Puck` (male), also for `en-GB`, `en-AU` and `en-IN`. Set `TWILIO_SAY_VOICE=default` to go back to Twilio's built-in voice. A misspelt voice name makes Twilio reject the TwiML (the call says "an application error has occurred"), so try a new name with `try-voice.js` first. Generative voices cost more than standard ones: see Twilio's voice pricing.
+
 ## Announcement audio
 
 When the technician joins, the room hears the spoken line "A technician has joined the call." To use a recording instead, save it as `public/connecting.mp3`; the server checks for the file each time. Iris listens for this line, so if you replace it with a recording, make the recording say the same words or change her prompt to match.
@@ -471,4 +483,5 @@ Restart the server after switching. `.env` and `reports/` are not tracked by git
 - [scripts/start-call.js](scripts/start-call.js): helper for `/start-call`
 - [scripts/tunnel.js](scripts/tunnel.js): starts ngrok and writes `PUBLIC_BASE_URL` into `.env`
 - [scripts/setup-agent-app.js](scripts/setup-agent-app.js): creates or updates the TwiML App for Iris's leg
+- [scripts/try-voice.js](scripts/try-voice.js): rings a number and speaks a sample brief in a chosen Twilio voice
 - [test/](test/): simulated webhook tests (`npm test`)

@@ -33,7 +33,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 25));
 // holdResumeMs: how long after a "technician did not pick up" update the music comes back.
 // recordLegs / liveTranscription / liveTranscriptionIrisLeg: the Twilio recordings and live
 // transcripts merged from full-call-recording. Off unless a test turns them on.
-async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelayMs = null, holdResumeMs = 40, cueQuietGapMs = 0, cueMaxWaitMs = 1000, handoverMaxWaitMs = 1000, updateFallbackMs = 0, handoverGraceMs = 0, handoverWrapUpWaitMs = 0, handoverReplyWaitMs = 0, recordLegs = false, liveTranscription = false, liveTranscriptionIrisLeg = false, fetchImpl = globalThis.fetch } = {}) {
+async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelayMs = null, holdResumeMs = 40, cueQuietGapMs = 0, cueMaxWaitMs = 1000, handoverMaxWaitMs = 1000, updateFallbackMs = 0, handoverGraceMs = 0, handoverWrapUpWaitMs = 0, handoverReplyWaitMs = 0, recordLegs = false, liveTranscription = false, liveTranscriptionIrisLeg = false, sayVoice = '', sayLanguage = 'en-US', fetchImpl = globalThis.fetch } = {}) {
   const created = []; //        calls.create(...)            -> technician calls and /start-call
   const updates = []; //        calls(sid).update(...)
   const legRecordings = []; //  calls(sid).recordings.create(...) -> recording the resident's own line
@@ -158,6 +158,8 @@ async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelay
     handoverWrapUpWaitMs,
     handoverReplyWaitMs,
     holdMusicUrl: 'http://twimlets.com/holdmusic?Bucket=com.twilio.music.classical',
+    sayVoice,
+    sayLanguage,
     recordLegs,
     liveTranscription,
     liveTranscriptionIrisLeg,
@@ -389,6 +391,40 @@ test('outbound start: /start-call rings the resident, who lands in the room; Iri
 });
 
 // ---------------------------------------------------------------- transfer
+
+test('voice: with TWILIO_SAY_VOICE every line Twilio speaks carries the voice and language (D38)', async (t) => {
+  const s = await setup({ sayVoice: 'Polly.Joanna-Generative', sayLanguage: 'en-GB' });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.tech(0).status('ringing');
+  const attrs = 'voice="Polly\\.Joanna-Generative" language="en-GB"';
+
+  const prompt = await s.tech(0).answered();
+  assert.match(prompt.text, new RegExp(`<Say ${attrs}>Leak under the kitchen sink in unit 4B\\.</Say><Gather[^>]*><Say ${attrs}>Press 1 to connect to the resident\\.</Say>`), 'brief and "Press 1"');
+  await s.tech(0).amd('human');
+  const accept = await s.tech(0).press('1');
+  assert.match(accept.text, new RegExp(`<Say ${attrs}>Connecting you to the resident\\.</Say>`));
+  const hold = await s.hook('/conference/tech-hold', { CallSid: s.tech(0).sid() });
+  assert.match(hold.text, new RegExp(`<Say ${attrs}>One moment please\\.</Say>`));
+  const joined = await s.hook('/conference/announce?kind=joined', { ConferenceSid: CONFERENCE });
+  assert.match(joined.text, new RegExp(`<Say ${attrs}>A technician has joined the call\\.</Say>`));
+  const update = await s.hook('/conference/announce?kind=tech-update&tech=0', { ConferenceSid: CONFERENCE });
+  assert.match(update.text, new RegExp(`<Say ${attrs}>Technician 1 did not pick up`));
+});
+
+test('voice: config defaults to a Polly generative voice, "default" restores Twilio\'s built-in voice, bad values are refused (D38)', () => {
+  const env = {
+    TWILIO_ACCOUNT_SID: 'AC' + '0'.repeat(32), TWILIO_AUTH_TOKEN: 'x', TWILIO_PHONE_NUMBER: '+15550000009',
+    ELEVENLABS_API_KEY: 'x', ELEVENLABS_AGENT_ID: 'agent_x', TOOL_SECRET: 'x', TECH_NUMBERS: '+15550000001',
+    PUBLIC_BASE_URL: 'https://example.ngrok-free.app', TWILIO_AGENT_APP_SID: 'AP' + '0'.repeat(32),
+  };
+  assert.equal(loadConfig(env).sayVoice, 'Polly.Joanna-Generative');
+  assert.equal(loadConfig(env).sayLanguage, 'en-US');
+  assert.equal(loadConfig({ ...env, TWILIO_SAY_VOICE: 'default' }).sayVoice, '', 'default = Twilio built-in voice');
+  assert.equal(loadConfig({ ...env, TWILIO_SAY_VOICE: 'Google.en-GB-Chirp3-HD-Aoede', TWILIO_SAY_LANGUAGE: 'en-GB' }).sayVoice, 'Google.en-GB-Chirp3-HD-Aoede');
+  assert.throws(() => loadConfig({ ...env, TWILIO_SAY_VOICE: 'bad voice"' }), /TWILIO_SAY_VOICE/);
+  assert.throws(() => loadConfig({ ...env, TWILIO_SAY_LANGUAGE: 'english' }), /TWILIO_SAY_LANGUAGE/);
+});
 
 test('accept: the technician joins the same room, nobody is moved, and Iris is still there', async (t) => {
   const s = await setup();

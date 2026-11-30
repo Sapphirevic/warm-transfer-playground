@@ -138,6 +138,10 @@ function createApp({ config, client, registerCall, conversations = null, logger 
   const secretHook = [express.json(), requireToolSecret];
   const wrap = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
   const sendTwiml = (res, vr) => res.type('text/xml').send(vr.toString());
+  // Every line Twilio speaks goes through here, so TWILIO_SAY_VOICE applies to all of them (D38).
+  const speak = (node, text) => (config.sayVoice
+    ? node.say({ voice: config.sayVoice, language: config.sayLanguage }, text)
+    : node.say(text));
 
   // ---------------------------------------------------------------- helpers
 
@@ -463,7 +467,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     const callback = `${base}/conference/status?resident=${residentCallSid}`;
     const vr = new VoiceResponse();
     if (liveResident && liveTranscription) addLiveTranscription(vr, residentCallSid, 'resident');
-    if (say) vr.say(say);
+    if (say) speak(vr, say);
     vr.dial().conference(
       {
         startConferenceOnEnter: true,
@@ -491,7 +495,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
 
   function sayAndHangup(res, text) {
     const vr = new VoiceResponse();
-    if (text) vr.say(text);
+    if (text) speak(vr, text);
     vr.hangup();
     sendTwiml(res, vr);
   }
@@ -525,7 +529,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       agent.state = 'none';
       log(`ERROR could not add Iris to the call resident=${residentCallSid}: ${twilioError(err)}`);
       const vr = new VoiceResponse();
-      vr.say('Sorry, we are having trouble connecting you right now. Please try again later.');
+      speak(vr, 'Sorry, we are having trouble connecting you right now. Please try again later.');
       vr.hangup();
       client.calls(residentCallSid).update({ twiml: vr.toString() }).catch(() => {});
     }
@@ -673,9 +677,9 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     const kind = req.query.kind;
     const vr = new VoiceResponse();
     const tech = Number.parseInt(req.query.tech, 10);
-    if (kind === 'tech-update' && tech >= 0) vr.say(techUpdateLine(tech));
+    if (kind === 'tech-update' && tech >= 0) speak(vr, techUpdateLine(tech));
     else if (kind === 'joined' && fs.existsSync(connectingFile)) vr.play(`${base}/public/connecting.mp3`);
-    else vr.say(ANNOUNCEMENTS[kind] || ANNOUNCEMENTS.joined);
+    else speak(vr, ANNOUNCEMENTS[kind] || ANNOUNCEMENTS.joined);
     sendTwiml(res, vr);
   });
 
@@ -966,7 +970,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
 
   app.post('/conference/tech-hold', twilioHook, (req, res) => {
     const vr = new VoiceResponse();
-    vr.say('One moment please.');
+    speak(vr, 'One moment please.');
     vr.pause({ length: 30 });
     sendTwiml(res, vr);
   });
@@ -1560,9 +1564,9 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     // The brief is said in full, outside the key-press step, so pressing 1 cannot cut it
     // short (D32: on a real call the technician pressed 1 two seconds into the brief and
     // never heard the progress). Only then: "Press 1".
-    vr.say(brief);
+    speak(vr, brief);
     const gather = vr.gather({ numDigits: 1, timeout: 6, action: `${base}/tech/accept?${query}`, method: 'POST' });
-    gather.say('Press 1 to connect to the resident.');
+    speak(gather, 'Press 1 to connect to the resident.');
     // No key pressed: Twilio falls through to here and we ask again.
     vr.redirect({ method: 'POST' }, `${base}/tech/answered?${query}&attempt=${attempt + 1}`);
     sendTwiml(res, vr);

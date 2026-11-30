@@ -69,6 +69,18 @@ function loadConfig(env = process.env) {
     throw new Error(`${name} must be true or false, got "${env[name]}"`);
   };
 
+  // The voice Twilio speaks the technician brief, "Press 1", "One moment please" and the room
+  // announcement in (D38). "default" keeps Twilio's built-in voice.
+  const voiceSetting = (env.TWILIO_SAY_VOICE || 'Polly.Joanna-Generative').trim();
+  const sayVoice = ['default', 'off', 'none'].includes(voiceSetting.toLowerCase()) ? '' : voiceSetting;
+  if (sayVoice && !/^[A-Za-z][A-Za-z0-9._-]*$/.test(sayVoice)) {
+    throw new Error(`TWILIO_SAY_VOICE must be a Twilio voice name such as Polly.Joanna-Generative or Google.en-US-Chirp3-HD-Aoede, or "default", got "${voiceSetting}"`);
+  }
+  const sayLanguage = (env.TWILIO_SAY_LANGUAGE || 'en-US').trim();
+  if (!/^[a-z]{2,3}-[A-Za-z]{2,4}$/.test(sayLanguage)) {
+    throw new Error(`TWILIO_SAY_LANGUAGE must be a language code such as en-US or en-GB, got "${env.TWILIO_SAY_LANGUAGE}"`);
+  }
+
   const publicBaseUrl = env.PUBLIC_BASE_URL.trim().replace(/\/+$/, '');
   if (!/^https?:\/\//.test(publicBaseUrl)) {
     throw new Error('PUBLIC_BASE_URL must start with https:// (your ngrok URL, no trailing path)');
@@ -119,6 +131,9 @@ function loadConfig(env = process.env) {
     // call within this long, the audio cue is used instead (D26).
     updateFallbackMs: Number(env.UPDATE_FALLBACK_MS) >= 0 && env.UPDATE_FALLBACK_MS !== undefined && env.UPDATE_FALLBACK_MS !== '' ? Number(env.UPDATE_FALLBACK_MS) : 8000,
     holdMusicUrl: (env.HOLD_MUSIC_URL || 'http://twimlets.com/holdmusic?Bucket=com.twilio.music.classical').trim(),
+    // Voice and language for every <Say> (D38). Empty voice = Twilio's built-in voice.
+    sayVoice,
+    sayLanguage,
     // Separate dual-channel recordings of the resident's own line and each technician's line,
     // next to the room recording (which is always made).
     recordLegs: flag('RECORD_LEGS'),

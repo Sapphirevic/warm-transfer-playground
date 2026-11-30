@@ -38,6 +38,7 @@ app.listen(config.port, (err) => {
   console.log('  dial mode   : one at a time, in this order; Iris tells the resident each time one does not pick up');
   console.log(`  technicians : ${config.techNumbers.join(', ')}`);
   console.log(`  ring timeout: ${config.ringTimeoutSec}s`);
+  console.log(`  Twilio voice: ${config.sayVoice ? `${config.sayVoice} (${config.sayLanguage})` : "Twilio's built-in voice"}`);
   console.log(`  transfer    : agent stays on the call (Iris leg via TwiML App ${config.agentAppSid})`);
   // Shortened so it can be compared with the agent ID shown in ElevenLabs at a glance.
   const agentId = config.elevenLabsAgentId;

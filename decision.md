@@ -16,6 +16,23 @@ Update it whenever a design choice is made or changed, and in the same commit as
 
 ## Decisions
 
+### 2026-11-30 - Twilio's voice is configurable and defaults to a generative voice (v0.16.0)
+
+**D38. Every line Twilio speaks (technician brief, "Press 1", "Connecting you to the resident.", "One moment please.", the room announcement, the cues Iris alone hears) goes through one helper that applies `TWILIO_SAY_VOICE` (default `Polly.Joanna-Generative`) and `TWILIO_SAY_LANGUAGE` (default `en-US`). `TWILIO_SAY_VOICE=default` restores Twilio's built-in voice.**
+
+Why: Victoria found Twilio's voice unnatural. Voice names and locales are copied from Twilio's `<Say>` text-to-speech page (format `{Provider}.{Voice}`; generative voices are a public beta; third-party voices may change without notice). Pricing was not read from Twilio: generative voices are billed differently from standard ones.
+Risk: a wrong voice name makes Twilio reject the TwiML. `scripts/try-voice.js` rings a number with a sample brief in any voice, to hear it first. The default has not been heard on a call, and it is not known whether this Twilio account (trial) allows generative voices.
+Not changed: Iris's voice (ElevenLabs), and hold music.
+
+**Echo on call `CAaa24…07e6` (15:18).** Victoria reported the technician heard himself after "Hello". Findings from the technician's recording (channel 1 = his voice, channel 2 = what he heard) and the resident's recording:
+- His two muted "Hello?" (21.5-23.7 s and 29.8-30.2 s) each come back on channel 2 about 1.07 s and 1.11 s later, 17-18 dB quieter (envelope correlation 0.93 and 0.85; chance 95th percentile 0.21 and 0.53).
+- The same two words are in the resident's microphone channel (raw line audio before Twilio mixes it), at the same offset both times (26.27 s and 26.31 s, correlation 0.93 and 0.86). The first "Hello?" was said while he was off hold but still muted (unmuted 15:18:29.1), so his voice cannot have reached the resident's line through Twilio: the resident's phone heard it through the air. The second was within about 0.5 s of the unmute, which the recording clocks cannot separate.
+- Later, unmuted speech ("Hello, Victoria.", "Okay. Okay. Alright.") has no return copy (0.36 and 0.28).
+So this is the two test phones being in earshot of each other, not a Twilio or server echo. Not a code change. Twilio's own transcripts agree: the resident's channel has "Hello?" at 56.03 s and the technician's channel 2 has "Hello? A technician has joined the call." at 30.77 s.
+**The caller's voice just before "One moment please." (same call).** Victoria heard a short burst of the caller in the technician's audio before the hold message. The technician joins the room first and is put on hold afterwards: join callback 15:18:16.872, hold request sent 15:18:17.295, Twilio fetches `/conference/tech-hold` 15:18:17.487, so he hears the live room for roughly 0.6 s plus Twilio's own join and hold latency. The caller was answering Iris at that moment ("no, there isn't", live transcript 15:18:19.4). Twilio's live transcript of the technician's line reads "...Connecting you to the resident **know they** 1 moment please.", which is that answer cut into the gap. The audio itself was checked by envelope correlation and is inconclusive (the window overlaps the hold message and the chance level is as high as 0.94). Not fixed: the real fix is to keep the technician out of the room until Iris is ready (wait in his own call with "One moment please.", then join muted), which changes when "technician joined" fires and the handover steps (D30-D34).
+
+Separate, seen in the same call: the technician was off hold but muted for about 8 s in silence (Iris did not speak, so the handover fell back at 6 s). That is why he said "Hello?" twice.
+
 ### 2026-11-30 - progress notes only report advice already given (v0.15.2)
 
 **D37. The `update_transfer` description, its `progress` parameter and the agent prompt now say: only advice already given to the caller, never advice about to be given.**
@@ -690,3 +707,4 @@ The tested prompt is in the README (Setup, step 4). It adds one exception to the
 | 2026-11-27 | Code cleanup (no behaviour change): handover block restructured, stale names and comments fixed, unused brief field removed, .env.example handover settings | `npm test` once | 99/99 pass |
 | 2026-11-27 | Report download: one standalone HTML file with the audio embedded (button on the report page, `/reports/<sid>/download`) | `npm test` once, includes a new download test | 100/100 pass |
 | 2026-11-30 | D36 cues never cut Iris off; no update dropped at "no technician" | (1) `npm test` once + the 9 cue tests again after fixing one assertion, (2) replay of call CAaf3d…2a2e's speech events, old vs new rule, (3) ElevenLabs transcript of that call | 103/103 pass (server only). Old rule sends at 13.722 (log 13.728); new at 18.652, after Iris finished. Not yet heard on a call |
+| 2026-11-30 | D38 Twilio voice configurable (default Polly.Joanna-Generative); echo and hold-gap findings | (1) `npm test` once, 105/105, (2) technician and resident recordings analysed (envelope correlation vs chance), (3) Twilio post-call and live transcripts | Echo: acoustic between the two test phones. Hold gap: supported by the live transcript ("know they") and log timings, audio check inconclusive. Voice not yet heard on a call; account support for generative voices unverified |
