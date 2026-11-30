@@ -33,7 +33,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 25));
 // holdResumeMs: how long after a "technician did not pick up" update the music comes back.
 // recordLegs / liveTranscription / liveTranscriptionIrisLeg: the Twilio recordings and live
 // transcripts merged from full-call-recording. Off unless a test turns them on.
-async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelayMs = null, holdResumeMs = 40, cueQuietGapMs = 0, cueMaxWaitMs = 1000, handoverMaxWaitMs = 1000, updateFallbackMs = 0, handoverGraceMs = 0, handoverWrapUpWaitMs = 0, handoverReplyWaitMs = 0, recordLegs = false, liveTranscription = false, liveTranscriptionIrisLeg = false, sayVoice = '', sayLanguage = 'en-US', fetchImpl = globalThis.fetch } = {}) {
+async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelayMs = null, holdResumeMs = 40, cueQuietGapMs = 0, cueMaxWaitMs = 1000, handoverMaxWaitMs = 1000, updateFallbackMs = 0, handoverGraceMs = 0, handoverWrapUpWaitMs = 0, handoverReplyWaitMs = 0, handoverWrapUpCue = false, handoverCueAllowanceMs = 0, recordLegs = false, liveTranscription = false, liveTranscriptionIrisLeg = false, sayVoice = '', sayLanguage = 'en-US', fetchImpl = globalThis.fetch } = {}) {
   const created = []; //        calls.create(...)            -> technician calls and /start-call
   const updates = []; //        calls(sid).update(...)
   const legRecordings = []; //  calls(sid).recordings.create(...) -> recording the resident's own line
@@ -64,6 +64,8 @@ async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelay
   const calls = (sid) => ({
     update: async (options) => {
       updates.push({ sid, ...options });
+      // The technician is moved from his own call into the room (D39).
+      if (options.url && options.url.includes('/tech/join')) roomActions.push(`tech:join:${options.url.includes('muted=1') ? 'muted' : 'unmuted'}`);
       if (failUpdatesFor.has(sid)) {
         throw Object.assign(new Error('Call is not in-progress'), { code: 21220 });
       }
@@ -157,6 +159,8 @@ async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelay
     handoverGraceMs,
     handoverWrapUpWaitMs,
     handoverReplyWaitMs,
+    handoverWrapUpCue,
+    handoverCueAllowanceMs,
     holdMusicUrl: 'http://twimlets.com/holdmusic?Bucket=com.twilio.music.classical',
     sayVoice,
     sayLanguage,
@@ -258,15 +262,33 @@ async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelay
       press: (Digits) => hook(`/tech/accept?${query}`, { CallSid: sid(), Digits }),
       joins: () => room('participant-join', { CallSid: sid() }),
       leaves: () => room('participant-leave', { CallSid: sid() }),
+      // Twilio fetching the TwiML the server asked for when it moved him into the room.
+      joinRequests: () => updates.filter((u) => u.sid === sid() && u.url && u.url.includes('/tech/join')),
     };
   };
 
-  // Technician i takes the call and arrives in the room.
-  async function techAcceptsAndJoins(i = 0) {
+  // Technician i takes the call and presses 1: he now waits in his own call (D39).
+  async function techAccepts(i = 0) {
     await tech(i).answered();
     const accept = await tech(i).press('1');
     await tick();
+    return accept;
+  }
+
+  // If the server has asked for technician i to be moved into the room (after Iris's reply, or
+  // the fallback), he arrives there. Once.
+  const arrived = new Set();
+  async function techJoinsIfAsked(i = 0) {
+    if (arrived.has(i) || !tech(i).joinRequests().length) return false;
+    arrived.add(i);
     await tech(i).joins();
+    await tick();
+    return true;
+  }
+
+  async function techAcceptsAndJoins(i = 0) {
+    const accept = await techAccepts(i);
+    await techJoinsIfAsked(i);
     return accept;
   }
 
@@ -285,7 +307,7 @@ async function setup({ techNumbers = ['+15550000001', '+15550000002'], holdDelay
 
   return {
     config, state, created, updates, legRecordings, techUpdates, residentAnnouncements, agentLegs, roomUpdates, mutes, holds, agentCues, roomActions, registered, logs, failUpdatesFor, answeredMeanwhile, flags, elevenLabs,
-    hook, json, get, room, avaJoins, avaLeaves, residentIsWithAva, residentAsksForTransfer, tech, techAcceptsAndJoins,
+    hook, json, get, room, avaJoins, avaLeaves, residentIsWithAva, residentAsksForTransfer, tech, techAccepts, techJoinsIfAsked, techAcceptsAndJoins,
     techCalls, endedWith, announcements, roomEnded, transfer, outcomes, report, close,
   };
 }
@@ -403,9 +425,7 @@ test('voice: with TWILIO_SAY_VOICE every line Twilio speaks carries the voice an
   assert.match(prompt.text, new RegExp(`<Say ${attrs}>Leak under the kitchen sink in unit 4B\\.</Say><Gather[^>]*><Say ${attrs}>Press 1 to connect to the resident\\.</Say>`), 'brief and "Press 1"');
   await s.tech(0).amd('human');
   const accept = await s.tech(0).press('1');
-  assert.match(accept.text, new RegExp(`<Say ${attrs}>Connecting you to the resident\\.</Say>`));
-  const hold = await s.hook('/conference/tech-hold', { CallSid: s.tech(0).sid() });
-  assert.match(hold.text, new RegExp(`<Say ${attrs}>One moment please\\.</Say>`));
+  assert.match(accept.text, new RegExp(`<Say ${attrs}>One moment please\\.</Say><Redirect`));
   const joined = await s.hook('/conference/announce?kind=joined', { ConferenceSid: CONFERENCE });
   assert.match(joined.text, new RegExp(`<Say ${attrs}>A technician has joined the call\\.</Say>`));
   const update = await s.hook('/conference/announce?kind=tech-update&tech=0', { ConferenceSid: CONFERENCE });
@@ -452,11 +472,16 @@ test('accept: the technician joins the same room, nobody is moved, and Iris is s
   await s.tech(0).amd('human');
 
   const accept = await s.tech(0).press('1');
-  assert.match(accept.text, new RegExp(`<Say>Connecting you to the resident\\.</Say><Dial><Conference[^>]*>${ROOM}</Conference>`));
-  assert.match(accept.text, /endConferenceOnExit="false"/, 'the technician leaving does not end the call');
+  assert.match(accept.text, /<Say>One moment please\.<\/Say><Redirect method="POST">[^<]*\/tech\/waiting\?resident=/, 'with Iris there he waits in his own call, not in the room (D39)');
+  assert.doesNotMatch(accept.text, /<Conference/);
   await tick();
   assert.equal(s.transfer().status, 'bridging');
 
+  // No update_transfer from Iris in time (the test timers are 0): the fallback moves him into the room, unmuted.
+  const join = await s.hook(`/tech/join?resident=${RESIDENT}&tech=0&muted=0`, { CallSid: s.tech(0).sid() });
+  assert.match(join.text, new RegExp(`<Dial><Conference[^>]*>${ROOM}</Conference>`));
+  assert.match(join.text, /endConferenceOnExit="false"/, 'the technician leaving does not end the call');
+  assert.doesNotMatch(join.text, /muted="true"/);
   await s.tech(0).joins();
   assert.equal(s.transfer().status, 'connected');
 
@@ -468,8 +493,8 @@ test('accept: the technician joins the same room, nobody is moved, and Iris is s
   assert.equal(s.roomEnded(), false);
   assert.equal(s.registered.length, 1, 'no second ElevenLabs conversation');
 
-  // Both are told the technician has arrived, Iris hands over, then she is silenced (D32).
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  // Iris is silenced, the technician moved in, and then the room is told he has arrived.
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
   assert.deepEqual(s.mutes, [{ conferenceSid: CONFERENCE, callSid: s.agentLegs[0].callSid, muted: true }], "it is Iris's leg that is muted");
   assert.equal(s.state.residentCalls.get(RESIDENT).agent.muted, true);
   assert.equal(s.roomUpdates[0].sid, CONFERENCE, 'no update_transfer in time here: the room announcement');
@@ -534,7 +559,7 @@ test('after connecting: the call survives the technician or Iris leaving, and en
   await tick();
   assert.equal(s.roomEnded(), false);
   assert.equal(s.state.residentCalls.get(RESIDENT).present.size, 2);
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined', 'mute:false', 'cue:left']);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined', 'mute:false', 'cue:left']);
   assert.equal(s.state.residentCalls.get(RESIDENT).agent.muted, false);
   assert.ok(s.report().agent_unmuted_at);
 
@@ -551,7 +576,7 @@ test('muting: if Twilio refuses the mute it is logged and the room is still told
   s.flags.failMute = true;
   await s.techAcceptsAndJoins(0);
 
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
   assert.ok(s.logs.some((line) => line.includes('ERROR could not mute Iris') && line.includes('Twilio error 20404')));
   assert.equal(s.state.residentCalls.get(RESIDENT).agent.muted, false);
   assert.equal(s.report().agent_muted_at, null, 'the report does not claim she was muted');
@@ -560,8 +585,11 @@ test('muting: if Twilio refuses the mute it is logged and the room is still told
   t.after(other.close);
   await other.residentAsksForTransfer();
   await other.avaLeaves();
-  await other.techAcceptsAndJoins(0);
-  assert.deepEqual(other.roomActions, ['tech:unmute', 'announce:joined'], 'no Iris to mute or wait for: the technician (who joined muted) is unmuted at once');
+  await other.techAccepts(0);
+  await other.tech(0).joins(); // straight from the accept TwiML: there was no separate move into the room
+  await tick();
+  assert.deepEqual(other.roomActions, ['announce:joined'], 'no Iris to mute or wait for: the technician joins unmuted straight from the accept TwiML');
+  assert.equal(other.tech(0).joinRequests().length, 0, 'no separate move into the room either');
 });
 
 // ---------------------------------------------------------------- hold music
@@ -589,7 +617,7 @@ test('hold music: shortly after the tool call the resident hears music and Iris 
 
   await s.techAcceptsAndJoins(0);
   // Music off first, then the announcement, so the resident hears it. Iris stays muted.
-  assert.deepEqual(s.roomActions, ['hold:true', 'mute:true', 'tech:hold', 'tech:unhold', 'tech:unmute', 'hold:false', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['hold:true', 'mute:true', 'tech:join:unmuted', 'hold:false', 'announce:joined']);
   assert.deepEqual(s.holds[1], { conferenceSid: CONFERENCE, callSid: RESIDENT, hold: false });
   assert.equal(s.state.residentCalls.get(RESIDENT).agent.muted, true);
   const report = s.report();
@@ -645,7 +673,7 @@ test('hold music: not started if the search is already over, and can be switched
   await quick.techAcceptsAndJoins(0);
   await new Promise((resolve) => setTimeout(resolve, 650));
   assert.deepEqual(quick.holds, []);
-  assert.deepEqual(quick.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(quick.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
 
   // HOLD_MUSIC_DELAY_SEC=off
   const off = await setup({ holdDelayMs: null });
@@ -1068,7 +1096,7 @@ test('update with hold music: music off and Iris unmuted for the update, back on
 
   // Technician 3 joins: music off, Iris stays muted, room told.
   await s.techAcceptsAndJoins(2);
-  assert.deepEqual(s.roomActions.slice(12), ['tech:hold', 'tech:unhold', 'tech:unmute', 'hold:false', 'announce:joined']);
+  assert.deepEqual(s.roomActions.slice(12), ['tech:join:unmuted', 'hold:false', 'announce:joined']);
   assert.equal(s.report().agent_mute_periods.at(-1).to, null, 'Iris stays muted with the technician on');
 });
 
@@ -1083,7 +1111,7 @@ test('update with hold music: a technician accepting before the music returns st
   await s.techAcceptsAndJoins(1); // well within the 200 ms
   await wait(250);
 
-  assert.deepEqual(s.roomActions, ['hold:true', 'mute:true', 'cue:tech-update:0', 'mute:false', 'hold:false', 'tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['hold:true', 'mute:true', 'cue:tech-update:0', 'mute:false', 'hold:false', 'mute:true', 'tech:join:unmuted', 'announce:joined']);
 });
 
 test('update with hold music: an update before the first hold replaces it, so the music cannot cut Iris off', async (t) => {
@@ -1383,8 +1411,8 @@ test('transcript: fetched from ElevenLabs after the call and shown on the report
     'My kitchen sink is leaking.',
     'called request_transfer',
     'Iris asked for a technician (request_transfer)',
-    'Technician +15550000001 joined the call',
     'Iris muted: she keeps listening but nobody hears her',
+    'Technician +15550000001 joined the call',
     'Hi, this is Kofi from maintenance.',
     'Kofi, I have Kennedy from unit 4B on the line.',
   ].map((text) => detail.indexOf(text));
@@ -1719,7 +1747,7 @@ test('troubleshooting branch: no hold music, Iris is told to troubleshoot safely
   assert.deepEqual(s.roomActions, ['cue:tech-update:0'], 'the update is only a cue to Iris; nothing to undo');
 
   await s.techAcceptsAndJoins(1);
-  assert.deepEqual(s.roomActions, ['cue:tech-update:0', 'tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined'], 'Iris is muted the moment the technician is in the room');
+  assert.deepEqual(s.roomActions, ['cue:tech-update:0', 'mute:true', 'tech:join:unmuted', 'announce:joined'], 'Iris is muted before the technician is moved into the room');
   assert.equal(s.state.residentCalls.get(RESIDENT).agent.muted, true);
   assert.deepEqual(s.report().hold_periods, []);
 });
@@ -1831,7 +1859,7 @@ test('cue pause: an update still waiting when a technician joins is dropped, nev
   await pause(100);
   assert.deepEqual(s.agentCues.map((c) => new URL(c.announceUrl).searchParams.get('kind')), [], '"technician 1 did not pick up" would be out of date');
   assert.ok(s.logs.some((line) => line.includes('CUE dropped 1 waiting cue(s) (technician joined)')));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined'], 'only the handoff; Iris was quiet, so nothing waits for the resident');
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined'], 'only the handoff; Iris was quiet, so nothing waits for the resident');
 });
 
 test('cue pause: "no technician" waits for a pause too, and a waiting update is still announced before it (D36)', async (t) => {
@@ -1945,21 +1973,24 @@ test('update_transfer: needs the secret, a real call_sid, a running search and n
 
 // ---------------------------------------------------------------- Iris finishes her sentence before the handover (D25)
 
-test('handover: a technician joining while Iris is talking waits for her to finish, then she is muted and the room told', async (t) => {
+test('handover: a technician who pressed 1 while Iris is talking waits outside for her to finish, then she is muted, he is moved in and the room told', async (t) => {
   const s = await setup({ handoverMaxWaitMs: 2000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
   await s.room('participant-speech-start', { CallSid: iris }); // Iris mid-sentence
-  await s.techAcceptsAndJoins(0);
-  await tick();
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'not muted mid-sentence; the technician waits on hold');
-  assert.ok(s.logs.some((line) => line.includes('HANDOVER technician on hold; Iris hands over in her next update_transfer reply')));
-  assert.equal(s.transfer().status, 'connected', 'the transfer itself is connected straight away');
+  await s.techAccepts(0);
+  assert.deepEqual(s.roomActions, [], 'not muted mid-sentence; the technician waits outside the room (D39)');
+  assert.equal(s.tech(0).joinRequests().length, 0, 'and has not been moved into the room');
+  assert.ok(s.logs.some((line) => line.includes('HANDOVER technician waits outside the room')));
+  assert.equal(s.transfer().status, 'bridging', 'not connected until he is in the room');
 
   await s.room('participant-speech-stop', { CallSid: iris });
   await tick();
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined'], 'muted only after she finished and wrapped up, then the technician, then the announcement');
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted'], 'muted only after she finished, then he is moved in');
+  await s.techJoinsIfAsked(0);
+  assert.equal(s.transfer().status, 'connected');
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined'], 'the announcement once he is in');
   assert.ok(s.logs.some((line) => line.includes('HANDOVER fallback: muting Iris')));
 });
 
@@ -1968,10 +1999,12 @@ test('handover: if Iris keeps talking, she is muted after the maximum wait; if s
   t.after(s.close);
   await s.residentAsksForTransfer();
   await s.room('participant-speech-start', { CallSid: s.agentLegs[0].callSid });
-  await s.techAcceptsAndJoins(0);
-  assert.deepEqual(s.roomActions, ['tech:hold']);
+  await s.techAccepts(0);
+  assert.deepEqual(s.roomActions, []);
   await new Promise((resolve) => setTimeout(resolve, 180));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted']);
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
   assert.ok(s.logs.some((line) => line.includes('HANDOVER waited the maximum time')));
   assert.ok(s.logs.some((line) => line.startsWith('WARN HANDOVER') || line.includes('WARN HANDOVER')), 'the safety net is logged as a warning');
 
@@ -1979,7 +2012,7 @@ test('handover: if Iris keeps talking, she is muted after the maximum wait; if s
   t.after(quiet.close);
   await quiet.residentAsksForTransfer();
   await quiet.techAcceptsAndJoins(0);
-  assert.deepEqual(quiet.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined'], 'Iris not talking: immediate, as before');
+  assert.deepEqual(quiet.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined'], 'Iris not talking: immediate, as before');
 });
 
 // ---------------------------------------------------------------- updates via the update_transfer reply (D26)
@@ -2053,7 +2086,7 @@ test('accept: progress reported after the brief is read to the technician when t
   await s.tech(0).answered(); // brief without progress
   await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'Standing fan is completely dead' });
   const accept = await s.tech(0).press('1');
-  assert.match(accept.text, /<Say>Update: Standing fan is completely dead\. Connecting you to the resident\.<\/Say>/);
+  assert.match(accept.text, /<Say>Update: Standing fan is completely dead\. One moment please\.<\/Say>/);
   assert.equal(s.report().technicians[0].update_on_accept, 'Standing fan is completely dead.');
   assert.ok(s.logs.some((line) => line.includes('BRIEF tech#0 update on accepting: "Standing fan is completely dead."')));
 
@@ -2064,14 +2097,14 @@ test('accept: progress reported after the brief is read to the technician when t
   await other.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'Valve closed' });
   await other.tech(0).answered();
   const plain = await other.tech(0).press('1');
-  assert.match(plain.text, /<Say>Connecting you to the resident\.<\/Say>/);
+  assert.match(plain.text, /<Say>One moment please\.<\/Say>/);
   assert.equal(other.report().technicians[0].update_on_accept, null);
 });
 
-test('handover: the safety net is 30 s by default (the technician is on hold meanwhile, D30)', () => {
+test('handover: the safety net is 60 s by default (the technician waits outside meanwhile, D39)', () => {
   const env = { TWILIO_ACCOUNT_SID: `AC${'1'.repeat(32)}`, TWILIO_AUTH_TOKEN: 'x', TWILIO_PHONE_NUMBER: TWILIO_NUMBER, ELEVENLABS_API_KEY: 'x', ELEVENLABS_AGENT_ID: 'agent_x', TECH_NUMBERS: '+15550000001', PUBLIC_BASE_URL: PUBLIC, TOOL_SECRET: 'x', TWILIO_AGENT_APP_SID: APP_SID };
   const c = loadConfig(env);
-  assert.equal(c.handoverMaxWaitMs, 30_000);
+  assert.equal(c.handoverMaxWaitMs, 60_000);
   assert.equal(loadConfig({ ...env, HANDOVER_MAX_WAIT_MS: '12000' }).handoverMaxWaitMs, 12_000);
   assert.equal(c.updateFallbackMs, 8_000);
   assert.equal(loadConfig({ ...env, UPDATE_FALLBACK_MS: '0' }).updateFallbackMs, 0);
@@ -2084,36 +2117,40 @@ test('handover grace: Iris quiet at the join but starting a sentence is not cut 
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
-  await s.techAcceptsAndJoins(0); // Iris quiet at this moment
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'not muted at once: grace period, technician on hold');
+  await s.techAccepts(0); // Iris quiet at this moment
+  assert.deepEqual(s.roomActions, [], 'not muted at once: grace period, technician waits outside');
   await s.room('participant-speech-start', { CallSid: iris }); // her next sentence starts within the grace
   await new Promise((resolve) => setTimeout(resolve, 350));
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'still talking after the grace: keep waiting');
-  assert.ok(s.logs.some((line) => line.includes('HANDOVER technician on hold; Iris hands over in her next update_transfer reply')));
+  assert.deepEqual(s.roomActions, [], 'still talking after the grace: keep waiting');
+  assert.ok(s.logs.some((line) => line.includes('HANDOVER technician waits outside the room')));
   await s.room('participant-speech-stop', { CallSid: iris });
   await tick();
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'a pause is not the end: she gets the grace period to carry on');
+  assert.deepEqual(s.roomActions, [], 'a pause is not the end: she gets the grace period to carry on');
   await new Promise((resolve) => setTimeout(resolve, 350));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined'], 'muted only after she finished');
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted'], 'muted only after she finished');
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
 });
 
 test('handover grace: if Iris stays quiet, the handover happens when the grace ends', async (t) => {
   const s = await setup({ handoverGraceMs: 150, handoverMaxWaitMs: 5000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
-  await s.techAcceptsAndJoins(0);
-  assert.deepEqual(s.roomActions, ['tech:hold']);
+  await s.techAccepts(0);
+  assert.deepEqual(s.roomActions, []);
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted']);
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
   assert.ok(s.logs.some((line) => line.includes('HANDOVER fallback: muting Iris')));
 });
 
 test('wrap-up: while a technician is joining, update_transfer tells Iris to finish her point and not start a new one', async (t) => {
-  const s = await setup({ handoverGraceMs: 0 });
+  const s = await setup({ handoverGraceMs: 0, handoverReplyWaitMs: 5000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   await s.tech(0).answered();
-  await s.tech(0).press('1'); // bridging: technician on the way into the room
+  await s.tech(0).press('1'); // bridging: technician waiting outside, about to be moved in
   await tick();
   const joining = await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'Router restarted, still red' });
   assert.match(joining.body.message, /A technician has accepted and is joining the call in a few seconds, already briefed\. Finish your point in a few words, then tell the caller in one short sentence that the technician is joining now/, 'first reply after press 1: she tells the caller (D34)');
@@ -2248,14 +2285,17 @@ test('technician leaves: Iris is unmuted, then told on her leg only that the tec
 });
 
 test('technician leaves while Iris is still finishing her sentence: no mute, no announcement, she is just told', async (t) => {
-  const s = await setup({ handoverMaxWaitMs: 2000 });
+  const s = await setup({ handoverMaxWaitMs: 2000, handoverReplyWaitMs: 5000, handoverWrapUpWaitMs: 5000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
+  await s.techAccepts(0);
   await s.room('participant-speech-start', { CallSid: iris }); // Iris mid-sentence
-  await s.techAcceptsAndJoins(0);
+  const reply = await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' }); // asked to tell the caller; he is moved in muted
+  assert.match(reply.body.message, /tell the caller in one short sentence that the technician is joining now/);
   await tick();
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'handover waiting for her sentence, technician on hold');
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['tech:join:muted'], 'in the room muted, to hear Iris; handover waiting for her sentence');
 
   await s.tech(0).leaves();
   await s.room('participant-speech-stop', { CallSid: iris });
@@ -2263,65 +2303,73 @@ test('technician leaves while Iris is still finishing her sentence: no mute, no 
   assert.ok(s.logs.some((line) => line.includes('HANDOVER cancelled: the technician left before Iris was muted')));
   assert.deepEqual(s.mutes, [], 'never muted: there is nobody to hand over to');
   assert.ok(!s.announcements().includes('joined'), 'the room is not told a technician joined');
-  assert.deepEqual(s.roomActions, ['tech:hold', 'cue:left'], 'no release for a technician who has gone');
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'cue:left'], 'no unmute for a technician who has gone');
 });
 
-// ---------------------------------------------------------------- technician on hold while Iris finishes (D30)
+// ---------------------------------------------------------------- technician waits outside the room while Iris finishes (D30, D39)
 
-test('technician hold: joins muted, waits on hold through every pause in Iris\'s turn, then is brought in after she is muted', async (t) => {
+test('technician waiting: stays in his own call through every pause in Iris\'s turn, then Iris is muted and he is moved in', async (t) => {
   const s = await setup({ handoverGraceMs: 200, handoverMaxWaitMs: 5000, cueQuietGapMs: 150 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
   await s.room('participant-speech-start', { CallSid: iris }); // Iris mid-sentence
 
-  // The technician's join TwiML: muted, so they cannot talk over Iris before the hold lands.
+  // He is not put in the room: he hears "One moment please" in his own call (D39).
   await s.tech(0).answered();
   const accept = await s.tech(0).press('1');
-  assert.match(accept.text, /<Conference[^>]*muted="true"/);
+  assert.match(accept.text, /<Say>One moment please\.<\/Say><Redirect/);
+  assert.doesNotMatch(accept.text, /<Conference/);
   await tick();
-  await s.tech(0).joins();
   const techSid = s.tech(0).sid();
-  assert.deepEqual(s.roomActions, ['tech:hold']);
-  assert.deepEqual(s.techUpdates[0], { conferenceSid: CONFERENCE, callSid: techSid, hold: true, holdUrl: `${PUBLIC}/conference/tech-hold`, holdMethod: 'POST' });
+  assert.deepEqual(s.roomActions, []);
+  assert.deepEqual(s.techUpdates, [], 'never held or unheld: he was never in the room');
 
-  // What the technician hears on hold.
-  const hold = await s.hook('/conference/tech-hold', { CallSid: techSid });
-  assert.match(hold.text, /<Say>One moment please\.<\/Say><Pause length="30"\/>/);
+  // What he hears while waiting: silence, and the call is kept alive.
+  const waiting = await s.hook(`/tech/waiting?resident=${RESIDENT}&tech=0`, { CallSid: techSid });
+  assert.match(waiting.text, /<Pause length="30"\/><Redirect method="POST">[^<]*\/tech\/waiting\?resident=/);
 
   // A short pause inside her turn, then more: still no handover.
   await s.room('participant-speech-stop', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 80));
   await s.room('participant-speech-start', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'a pause inside her turn does not cut her off');
+  assert.deepEqual(s.roomActions, [], 'a pause inside her turn does not cut her off');
   assert.deepEqual(s.mutes, []);
 
-  // She finishes: the wrap-up cue goes out after a pause, then once she has been quiet for
-  // the grace period she is muted and the technician comes in.
+  // She finishes: once she has been quiet for the grace period she is muted and he is moved in.
   await s.room('participant-speech-stop', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 600));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
-  assert.deepEqual(s.techUpdates[1], { conferenceSid: CONFERENCE, callSid: techSid, hold: false, muted: false }, 'off hold and unmuted together (fallback: no update_transfer)');
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted']);
+  const request = s.tech(0).joinRequests()[0];
+  assert.equal(request.url, `${PUBLIC}/tech/join?resident=${RESIDENT}&tech=0&muted=0`);
+  const join = await s.hook(new URL(request.url).pathname + new URL(request.url).search, { CallSid: techSid });
+  assert.match(join.text, new RegExp(`<Dial><Conference[^>]*>${ROOM}</Conference>`));
+  assert.doesNotMatch(join.text, /muted="true"/, 'unmuted: Iris is already silent');
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
 
   const report = s.report();
   assert.equal(report.technician_hold_periods.length, 1);
-  assert.ok(report.technician_hold_periods[0].from && report.technician_hold_periods[0].to, 'the hold opened and closed');
-  assert.ok(Date.parse(report.technician_hold_periods[0].to) >= Date.parse(report.agent_mute_periods[0].from), 'fallback (no update_transfer): off hold only after Iris is muted');
+  assert.ok(report.technician_hold_periods[0].from && report.technician_hold_periods[0].to, 'the wait outside the room opened and closed');
+  assert.ok(Date.parse(report.technician_hold_periods[0].to) >= Date.parse(report.agent_mute_periods[0].from), 'Iris is muted before he reaches the room');
 });
 
-test('technician hold: with no Iris in the room, the technician is unmuted straight away (no hold)', async (t) => {
+test('technician waiting: with no Iris in the room, he goes straight into the room unmuted', async (t) => {
   const s = await setup({ handoverGraceMs: 200 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   await s.avaLeaves();
   await s.tech(0).answered();
-  await s.tech(0).press('1');
+  const accept = await s.tech(0).press('1');
+  assert.match(accept.text, /<Say>Connecting you to the resident\.<\/Say><Dial><Conference/);
+  assert.doesNotMatch(accept.text, /muted="true"/);
   await tick();
   await s.tech(0).joins();
   await tick();
-  assert.ok(!s.roomActions.includes('tech:hold'));
-  assert.deepEqual(s.techUpdates.map((u) => u.muted), [false], 'unmuted once, never held');
+  assert.deepEqual(s.techUpdates, [], 'never held, never needs unmuting');
+  assert.equal(s.tech(0).joinRequests().length, 0);
+  assert.deepEqual(s.roomActions, ['announce:joined']);
 });
 
 test('technician leaves after the resident: no cue', async (t) => {
@@ -2364,37 +2412,42 @@ test('transcript: the "technician has left" cue is labelled as a cue to Iris onl
   assert.doesNotMatch(merged, /The technician has left the call\. Please speak/, 'the cue is not a line someone said');
 });
 
-// ---------------------------------------------------------------- handoff via the update_transfer reply (D33)
+// ---------------------------------------------------------------- handoff via the update_transfer reply (D33, D34, D39)
 
-test('handoff: Iris is asked to hand over in her next update_transfer reply; the technician hears just that sentence', async (t) => {
+const TOLD = /^A technician has accepted and is joining the call in a few seconds, already briefed\. Finish your point in a few words, then tell the caller in one short sentence that the technician is joining now/;
+
+test('handoff: Iris is asked in her next update_transfer reply; the technician is moved in muted to hear her, then unmuted', async (t) => {
   const s = await setup({ handoverGraceMs: 100, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 2000, handoverMaxWaitMs: 8000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
-  await s.techAcceptsAndJoins(0);
-  await tick();
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'no spoken cue to Iris at all');
+  await s.techAccepts(0);
+  assert.deepEqual(s.roomActions, [], 'no spoken cue to Iris at all, and he waits outside the room');
 
   // The caller answers; Iris calls update_transfer as she does after each answer.
   const reply = await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'Sink full of standing water.' });
-  assert.match(reply.body.message, /^The technician has joined, is listening, and already has the brief\. Say one short sentence handing the caller over/);
+  assert.match(reply.body.message, TOLD);
   await tick();
-  assert.deepEqual(s.roomActions, ['tech:hold', 'tech:unhold'], 'off hold, still muted, to hear her handover');
-  assert.equal(s.techUpdates[1].muted, undefined);
+  assert.deepEqual(s.roomActions, ['tech:join:muted'], 'moved into the room muted, to hear her handover');
+  assert.match(s.tech(0).joinRequests()[0].url, /muted=1/);
+  const join = await s.hook(new URL(s.tech(0).joinRequests()[0].url).pathname + new URL(s.tech(0).joinRequests()[0].url).search, { CallSid: s.tech(0).sid() });
+  assert.match(join.text, /<Conference[^>]*muted="true"/, 'his join TwiML is muted');
+  await s.techJoinsIfAsked(0);
 
-  // "The technician is with us now, I'll hand you over."
+  // "Good news, a technician is joining us now."
   await s.room('participant-speech-start', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(s.mutes.length, 0, 'not muted while she says it');
   await s.room('participant-speech-stop', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'tech:unhold', 'mute:true', 'tech:unmute', 'cue:joined']);
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true', 'tech:unmute', 'cue:joined']);
   assert.deepEqual(s.announcements(), [], 'Iris was the announcement');
   assert.equal(s.report().handoff_by, 'iris');
+  assert.ok(s.logs.some((line) => line.includes('HANDOVER Iris handed over: muting Iris')));
 
   // A second update_transfer gets the normal message, not a second handover request.
   const again = await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
-  assert.doesNotMatch(again.body.message, /Say one short sentence/);
+  assert.doesNotMatch(again.body.message, /tell the caller in one short sentence/);
 });
 
 test('handoff: a sentence Iris was already saying when the reply came does not count as her handover', async (t) => {
@@ -2402,7 +2455,7 @@ test('handoff: a sentence Iris was already saying when the reply came does not c
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
-  await s.techAcceptsAndJoins(0);
+  await s.techAccepts(0);
   await s.room('participant-speech-start', { CallSid: iris }); // talking before the reply
   await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
   await s.room('participant-speech-stop', { CallSid: iris }); // end of that earlier sentence
@@ -2410,18 +2463,20 @@ test('handoff: a sentence Iris was already saying when the reply came does not c
   assert.equal(s.mutes.length, 0, 'still waiting for the handover sentence');
 });
 
-test('handoff fallback: no update_transfer call in time -> once Iris is quiet, the technician comes in and the room is told', async (t) => {
+test('handoff fallback: no update_transfer call in time -> once Iris is quiet, he is moved in unmuted and the room is told', async (t) => {
   const s = await setup({ handoverGraceMs: 50, handoverReplyWaitMs: 150, handoverMaxWaitMs: 8000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
   await s.room('participant-speech-start', { CallSid: iris });
-  await s.techAcceptsAndJoins(0);
+  await s.techAccepts(0);
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'not while she is talking');
+  assert.deepEqual(s.roomActions, [], 'not while she is talking');
   await s.room('participant-speech-stop', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted']);
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['mute:true', 'tech:join:unmuted', 'announce:joined']);
   assert.equal(s.report().handoff_by, 'room announcement');
 });
 
@@ -2429,10 +2484,12 @@ test('handoff fallback: Iris gets the reply but does not speak -> handed over wi
   const s = await setup({ handoverGraceMs: 0, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 150, handoverMaxWaitMs: 8000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
-  await s.techAcceptsAndJoins(0);
+  await s.techAccepts(0);
   await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
+  await tick();
+  await s.techJoinsIfAsked(0);
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'tech:unhold', 'mute:true', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true', 'tech:unmute', 'announce:joined']);
 });
 
 test('brief: said in full before "Press 1", so pressing a key cannot cut it short', async (t) => {
@@ -2443,7 +2500,7 @@ test('brief: said in full before "Press 1", so pressing a key cannot cut it shor
   const answer = await s.tech(0).answered();
   assert.match(answer.text, /<Say>Leak under the kitchen sink in unit 4B\. Progress so far: Valve under the sink is off\.<\/Say><Gather[^>]*><Say>Press 1 to connect to the resident\.<\/Say><\/Gather>/);
   const accept = await s.tech(0).press('1');
-  assert.match(accept.text, /<Say>Connecting you to the resident\.<\/Say>/, 'no repeat of what they heard');
+  assert.match(accept.text, /<Say>One moment please\.<\/Say>/, 'no repeat of what they heard');
 });
 
 test('brief: progress newer than the brief is read on pressing 1', async (t) => {
@@ -2453,56 +2510,193 @@ test('brief: progress newer than the brief is read on pressing 1', async (t) => 
   await s.tech(0).answered();
   await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'Valve under the sink is off.' });
   const accept = await s.tech(0).press('1');
-  assert.match(accept.text, /<Say>Update: Valve under the sink is off\. Connecting you to the resident\.<\/Say>/);
+  assert.match(accept.text, /<Say>Update: Valve under the sink is off\. One moment please\.<\/Say>/);
 });
 
 // ---------------------------------------------------------------- told at press 1 (D34)
 
-test('handoff (call 18:07 replayed): the update_transfer right after press 1 asks Iris to tell the caller; tech comes in once she has, no Twilio announcement', async (t) => {
+test('handoff (call 18:07 replayed): the update_transfer right after press 1 asks Iris to tell the caller; he is moved in muted and comes in once she has, no Twilio announcement', async (t) => {
   const s = await setup({ handoverGraceMs: 100, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 2000, handoverMaxWaitMs: 8000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
-  await s.tech(0).answered();
-  await s.tech(0).press('1');
-  // 0.6 s later on the real call: Iris's update_transfer, while the technician is still joining.
+  await s.techAccepts(0);
+  // 0.6 s later on the real call: Iris's update_transfer, while the technician waits outside.
   const reply = await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'Faucet confirmed fully off.' });
   assert.match(reply.body.message, /tell the caller in one short sentence that the technician is joining now/);
+  await tick();
+  await s.techJoinsIfAsked(0);
   // "Good news, a technician is joining us now."
   await s.room('participant-speech-start', { CallSid: iris });
   await s.room('participant-speech-stop', { CallSid: iris });
-  await s.tech(0).joins();
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'cue:joined']);
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true', 'tech:unmute', 'cue:joined']);
   assert.deepEqual(s.announcements(), [], 'Iris told the caller: no Twilio announcement');
-  assert.ok(s.logs.some((line) => line.includes('HANDOVER Iris told the caller: muting Iris')));
+  assert.ok(s.logs.some((line) => line.includes('HANDOVER Iris handed over: muting Iris')));
 });
 
-test('handoff (told at press 1): still saying it when the technician joins -> technician waits, then comes in', async (t) => {
+test('handoff (told at press 1): still saying it when the technician reaches the room -> he waits muted, then is unmuted', async (t) => {
   const s = await setup({ handoverGraceMs: 100, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 2000, handoverMaxWaitMs: 8000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
   const iris = s.agentLegs[0].callSid;
-  await s.tech(0).answered();
-  await s.tech(0).press('1');
+  await s.techAccepts(0);
   await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
   await s.room('participant-speech-start', { CallSid: iris });
-  await s.tech(0).joins();
+  await tick();
+  await s.techJoinsIfAsked(0);
   await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.deepEqual(s.roomActions, ['tech:hold'], 'not cut off');
+  assert.deepEqual(s.roomActions, ['tech:join:muted'], 'not cut off');
   await s.room('participant-speech-stop', { CallSid: iris });
   await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'cue:joined']);
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true', 'tech:unmute', 'cue:joined']);
 });
 
 test('handoff (told at press 1): Iris never says it -> fallback announcement', async (t) => {
   const s = await setup({ handoverGraceMs: 50, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 200, handoverMaxWaitMs: 8000 });
   t.after(s.close);
   await s.residentAsksForTransfer();
-  await s.tech(0).answered();
-  await s.tech(0).press('1');
+  await s.techAccepts(0);
   await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
-  await s.tech(0).joins();
+  await tick();
+  await s.techJoinsIfAsked(0);
   await new Promise((resolve) => setTimeout(resolve, 400));
-  assert.deepEqual(s.roomActions, ['tech:hold', 'mute:true', 'tech:unhold', 'tech:unmute', 'announce:joined']);
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true', 'tech:unmute', 'announce:joined']);
+});
+
+// ---------------------------------------------------------------- wrap-up cue when she makes no update_transfer call (D39)
+
+const WRAPUP = { handoverWrapUpCue: true, handoverGraceMs: 50, handoverReplyWaitMs: 150, handoverWrapUpWaitMs: 2000, handoverMaxWaitMs: 8000 };
+
+test('wrap-up cue: no update_transfer call in time -> Iris gets "Wrap up now.", the technician is moved in muted, she tells the caller, then she is muted and he is unmuted', async (t) => {
+  const s = await setup(WRAPUP);
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  const iris = s.agentLegs[0].callSid;
+  await s.techAccepts(0);
+  assert.deepEqual(s.roomActions, [], 'nothing yet: she still has time to call update_transfer');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(s.roomActions, ['cue:wrapup', 'tech:join:muted'], 'the cue to Iris, then he joins muted to hear her');
+  assert.ok(s.logs.some((line) => line.includes('asking Iris to wrap up with a cue')));
+  const played = await s.hook('/conference/announce?kind=wrapup', { CallSid: iris });
+  assert.match(played.text, /<Say>Wrap up now\.<\/Say>/);
+  await s.techJoinsIfAsked(0);
+
+  // "Good news, a technician is joining us now."
+  await s.room('participant-speech-start', { CallSid: iris });
+  await s.room('participant-speech-stop', { CallSid: iris });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(s.roomActions, ['cue:wrapup', 'tech:join:muted', 'mute:true', 'tech:unmute', 'cue:joined']);
+  assert.deepEqual(s.announcements(), [], 'Iris told the caller: no Twilio announcement');
+  assert.equal(s.report().handoff_by, 'iris');
+});
+
+test('wrap-up cue: waits for a pause and never goes over Iris', async (t) => {
+  const s = await setup({ ...WRAPUP, cueQuietGapMs: 40, cueMaxWaitMs: 5000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  const iris = s.agentLegs[0].callSid;
+  await s.room('participant-speech-start', { CallSid: iris });
+  await s.techAccepts(0);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(s.agentCues, [], 'she is talking: the cue waits');
+  assert.equal(s.tech(0).joinRequests().length, 0, 'and he is not moved in before it is sent');
+  await s.room('participant-speech-stop', { CallSid: iris });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(cueKinds(s), ['wrapup']);
+});
+
+test('wrap-up cue: if Iris calls update_transfer while the cue is still waiting, the cue is dropped and she gets the normal reply', async (t) => {
+  const s = await setup({ ...WRAPUP, cueQuietGapMs: 40, cueMaxWaitMs: 5000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  const iris = s.agentLegs[0].callSid;
+  await s.room('participant-speech-start', { CallSid: iris });
+  await s.techAccepts(0);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // the cue is queued, waiting for her to stop
+  const reply = await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
+  assert.match(reply.body.message, TOLD);
+  await s.room('participant-speech-stop', { CallSid: iris });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(s.agentCues, [], 'no cue: she was already asked through the tool reply');
+  assert.ok(s.logs.some((line) => line.includes('CUE dropped 1 waiting cue(s) (Iris called update_transfer first)')));
+});
+
+test('wrap-up cue: her speech while the cue is still playing is not taken as her handover', async (t) => {
+  const s = await setup({ ...WRAPUP, handoverCueAllowanceMs: 400, handoverWrapUpWaitMs: 200 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  const iris = s.agentLegs[0].callSid;
+  await s.techAccepts(0);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // cue sent
+  await s.techJoinsIfAsked(0);
+  await s.room('participant-speech-start', { CallSid: iris }); // within the 400 ms the cue takes to play
+  await s.room('participant-speech-stop', { CallSid: iris });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(s.mutes.length, 0, 'not muted: that was not her handover');
+  await new Promise((resolve) => setTimeout(resolve, 600)); // she never says it: fallback after allowance + wait
+  assert.deepEqual(s.roomActions.slice(-3), ['mute:true', 'tech:unmute', 'announce:joined']);
+  assert.equal(s.report().handoff_by, 'room announcement');
+});
+
+test('wrap-up cue: HANDOVER_WRAPUP_CUE defaults on, 10 s wait, 60 s safety net, and can be switched off', () => {
+  const env = { TWILIO_ACCOUNT_SID: `AC${'1'.repeat(32)}`, TWILIO_AUTH_TOKEN: 'x', TWILIO_PHONE_NUMBER: TWILIO_NUMBER, ELEVENLABS_API_KEY: 'x', ELEVENLABS_AGENT_ID: 'agent_x', TECH_NUMBERS: '+15550000001', PUBLIC_BASE_URL: PUBLIC, TOOL_SECRET: 'x', TWILIO_AGENT_APP_SID: APP_SID };
+  const c = loadConfig(env);
+  assert.equal(c.handoverWrapUpCue, true);
+  assert.equal(c.handoverReplyWaitMs, 10_000);
+  assert.equal(c.handoverMaxWaitMs, 60_000);
+  assert.equal(c.handoverCueAllowanceMs, 2_500);
+  assert.equal(loadConfig({ ...env, HANDOVER_WRAPUP_CUE: 'false' }).handoverWrapUpCue, false);
+});
+
+test('handoff: the technician reaches the room after Iris is already muted (slow join) -> he is unmuted the moment he arrives', async (t) => {
+  const s = await setup({ handoverGraceMs: 0, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 150, handoverMaxWaitMs: 8000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.techAccepts(0);
+  await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
+  await new Promise((resolve) => setTimeout(resolve, 300)); // Iris never speaks: fallback, Iris muted, but he has not arrived yet
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true'], 'Iris muted; nothing to unmute yet');
+  await s.techJoinsIfAsked(0);
+  assert.deepEqual(s.roomActions, ['tech:join:muted', 'mute:true', 'tech:unmute', 'announce:joined'], 'unmuted and the room told as he arrives');
+});
+
+test('technician waiting: hangs up before reaching the room -> Iris is told there is no technician, nothing is muted, no join is attempted (D39)', async (t) => {
+  const s = await setup({ handoverReplyWaitMs: 5000, handoverWrapUpWaitMs: 5000, handoverMaxWaitMs: 8000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.techAccepts(0);
+  await s.tech(0).status('completed'); // hung up while waiting
+  await tick();
+  assert.ok(s.logs.some((line) => line.includes('accepted but the call ended before joining the room')));
+  assert.ok(s.logs.some((line) => line.includes('HANDOVER cancelled: no technician')));
+  assert.equal(s.transfer().status, 'failed');
+  assert.deepEqual(s.mutes.filter((m) => m.muted === true), [], 'Iris never muted');
+  assert.equal(s.tech(0).joinRequests().length, 0);
+  assert.deepEqual(cueKinds(s), ['unavailable']);
+});
+
+test('technician waiting: the resident hangs up while he waits -> his call is ended and nothing is joined', async (t) => {
+  const s = await setup({ handoverReplyWaitMs: 5000, handoverWrapUpWaitMs: 5000, handoverMaxWaitMs: 8000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.techAccepts(0);
+  await s.room('participant-leave', { CallSid: RESIDENT });
+  await tick();
+  assert.ok(s.endedWith(s.tech(0).sid()).includes('completed'), 'his waiting call is hung up');
+  assert.equal(s.tech(0).joinRequests().length, 0);
+  assert.equal(s.report().result, 'resident hung up');
+});
+
+test('technician waiting: Twilio refusing to move him into the room is logged and ends as "no technician" (D39)', async (t) => {
+  const s = await setup({ handoverGraceMs: 0, handoverReplyWaitMs: 3000, handoverWrapUpWaitMs: 5000, handoverMaxWaitMs: 8000 });
+  t.after(s.close);
+  await s.residentAsksForTransfer();
+  await s.techAccepts(0);
+  s.failUpdatesFor.add(s.tech(0).sid());
+  await s.json('/tool/update-transfer', { call_sid: RESIDENT, progress: 'x' });
+  await tick();
+  assert.ok(s.logs.some((line) => line.includes('ERROR could not move the technician into the room')));
+  assert.equal(s.transfer().status, 'failed');
+  assert.deepEqual(cueKinds(s), ['unavailable']);
 });

@@ -16,6 +16,30 @@ Update it whenever a design choice is made or changed, and in the same commit as
 
 ## Decisions
 
+### 2026-11-30 - the technician waits outside the room until Iris is ready; a wrap-up cue when she skips update_transfer (v0.17.0)
+
+**D39. After pressing 1 the technician stays in his own call ("One moment please", then silence). He is moved into the room only when Iris is asked to hand over, muted so he hears her, and unmuted once she is done. If Iris makes no `update_transfer` call within `HANDOVER_REPLY_WAIT_MS` (10 s), she is sent a short cue, "Wrap up now.", at a pause. This replaces "join the room, then be put on hold" (D30) and the 5 s fallback.**
+
+Found on call `CA5111…9e981` (2026-11-30, 15:44), as Victoria reported it: the technician "sort of joined the room, heard Iris briefly" before "One moment please", and "Iris needs to wrap up with the caller before it hands off".
+- **Leak.** The technician pressed 1 at 15:45:43 and joined the room at 15:45:59.67, because "Update: … Connecting you to the resident." (about 13 s of speech) played first. The hold request went out at 15:46:00.79 and Twilio fetched the hold TwiML at 00.88: about 1.2 s in the live room. His live transcript reads "…Connecting you to the resident **oval or round handle on the** 1, please." That is Iris's "It's usually a small oval or round handle on the pipes…" between his two lines. A second earlier call leaked the caller's "No, there isn't" the same way. Any join-then-hold design has this gap: the hold can only be sent after Twilio reports the join, and that round trip was 0.6-1.2 s.
+- **No wrap-up.** Iris skipped `update_transfer` for three turns in a row (15:45:42 to the end of the log). The old fallback fired 5 s after the join, waited for her to stop, muted her mid-troubleshooting ("…turn it clockwise until it stops and tell me if you see it") and the caller heard only Twilio's "A technician has joined the call". The caller then answered "Yeah, I have seen it…" to nobody. Waiting longer would not have helped on this call: the 15 s mark fell just as the caller answered.
+
+What changed:
+- **Waiting outside.** `/tech/accept` answers with the update and "One moment please." and redirects to `/tech/waiting` (a silent 30 s pause that loops). `startHandover` runs from the accept, not from the join. Without Iris in the room he still goes straight in, unmuted.
+- **Moving him in.** `joinTechnician` makes Twilio fetch `/tech/join` for his call (REST call update), muted when it is to hear Iris, unmuted for the plain fallback. If Twilio refuses, it is logged and the search ends as "no technician" (Iris is told). A technician who hangs up while waiting is handled by the existing "accepted but dropped before the room" path, which now also cancels the handover.
+- **Order at the end.** Iris is muted first, then he is unmuted (or moved in unmuted), then the "joined" cue (Iris only) or the room announcement (fallback). Transcript markers therefore show "Iris muted" before "Technician joined" on the fallback path.
+- **Wrap-up cue.** `askWithCue` queues "Wrap up now." through the pause-aware cue queue (D23, D36), so it never plays over Iris. If she calls `update_transfer` first, the cue is dropped. Her speech while the cue plays (`HANDOVER_CUE_ALLOWANCE_MS`, 2.5 s) is not taken as her handover. The cue has no "technician" in it because a cue starting "Technician here" was answered with `skip_turn` (D33). `HANDOVER_WRAPUP_CUE=false` goes straight to the room announcement.
+- **Defaults.** `HANDOVER_REPLY_WAIT_MS` 5 s -> 10 s, `HANDOVER_MAX_WAIT_MS` 30 s -> 60 s (he waits outside, so waiting costs nothing in the room).
+- **Iris's prompt on ElevenLabs** (main branch, version `agtvrsn_8801…` -> `agtvrsn_0201…`): "After every answer from the caller, call the update_transfer tool first and then reply, never skip it", and an explicit exception to "never say a technician is on their way" for the "Wrap up now" cue (do not use skip_turn). The previous prompt is backed up in the session scratchpad, not in the repo.
+- `technician_hold_periods` in the report now means "waiting outside the room".
+
+Trade-offs:
+- The technician hears nothing for up to about 10 s plus Iris's sentence after "One moment please".
+- The cue is untested on a real call, and D33 shows Iris can answer a cue with silence. If she does, the 6 s fallback still gives the room announcement. If it misbehaves, set `HANDOVER_WRAPUP_CUE=false`.
+- The handover can now take longer on a call where Iris is slow to reach a pause: cue wait up to `CUE_MAX_WAIT_MS` (20 s).
+
+Checks: (1) `npm test` 114/114 (about 25 tests rewritten for the new order, 9 new: slow join, hang-up while waiting twice, Twilio refusing the join, the cue sent at a pause, dropped when she calls the tool first, speech during the cue ignored, config defaults), (2) the real call's log walked through by hand against the new state machine (the old fallback would have muted her mid-question; the new one cues her at the next pause), (3) the technician's live transcript showing the leak. Not yet heard on a call.
+
 ### 2026-11-30 - Twilio's voice is configurable and defaults to a generative voice (v0.16.0)
 
 **D38. Every line Twilio speaks (technician brief, "Press 1", "Connecting you to the resident.", "One moment please.", the room announcement, the cues Iris alone hears) goes through one helper that applies `TWILIO_SAY_VOICE` (default `Polly.Joanna-Generative`) and `TWILIO_SAY_LANGUAGE` (default `en-US`). `TWILIO_SAY_VOICE=default` restores Twilio's built-in voice.**
@@ -708,3 +732,4 @@ The tested prompt is in the README (Setup, step 4). It adds one exception to the
 | 2026-11-27 | Report download: one standalone HTML file with the audio embedded (button on the report page, `/reports/<sid>/download`) | `npm test` once, includes a new download test | 100/100 pass |
 | 2026-11-30 | D36 cues never cut Iris off; no update dropped at "no technician" | (1) `npm test` once + the 9 cue tests again after fixing one assertion, (2) replay of call CAaf3d…2a2e's speech events, old vs new rule, (3) ElevenLabs transcript of that call | 103/103 pass (server only). Old rule sends at 13.722 (log 13.728); new at 18.652, after Iris finished. Not yet heard on a call |
 | 2026-11-30 | D38 Twilio voice configurable (default Polly.Joanna-Generative); echo and hold-gap findings | (1) `npm test` once, 105/105, (2) technician and resident recordings analysed (envelope correlation vs chance), (3) Twilio post-call and live transcripts | Echo: acoustic between the two test phones. Hold gap: supported by the live transcript ("know they") and log timings, audio check inconclusive. Voice not yet heard on a call; account support for generative voices unverified |
+| 2026-11-30 | D39 technician waits outside the room; "Wrap up now." cue when Iris skips update_transfer; prompt updated on ElevenLabs | (1) `npm test` once at the end, 114/114, (2) real call 15:44 walked through by hand, (3) technician live transcript and the log timings (join 15:45:59.67, hold 15:46:00.79) | Server behaviour only. Not yet heard on a call: whether Iris answers "Wrap up now." in her own words is untested |

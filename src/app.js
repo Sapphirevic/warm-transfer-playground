@@ -28,6 +28,7 @@ const CALL_ENDED = new Set(['completed', 'busy', 'no-answer', 'failed', 'cancele
 const MAX_PROMPTS = 3;
 const FALLBACK_FIRST_MESSAGE = 'Sorry, no technician is available right now. Can I take a message?';
 const TECH_ANNOUNCEMENT = 'Connecting you to the resident.';
+const TECH_WAIT_LINE = 'One moment please.';
 // Spoken into the room for everyone. Iris hears them like anything else said on the
 // call, so her prompt can react to these exact phrases.
 const ANNOUNCEMENTS = {
@@ -37,6 +38,10 @@ const ANNOUNCEMENTS = {
   // silent (skip_turn), so without this she does not answer the resident once the technician
   // has gone. Worded as an instruction so it works without a prompt change.
   left: 'The technician has left the call. Please speak to the caller again.',
+  // Cue to Iris only (D39): sent when she has made no update_transfer call after the technician
+  // pressed 1. Deliberately short and without the word "technician": on call 17:44 a cue that
+  // started "Technician here" was answered with skip_turn (D33). Her prompt says what to say.
+  wrapup: 'Wrap up now.',
 };
 // Played to Iris's leg only (the resident does not hear it) when technician i (0-based)
 // did not take the call and another one is about to be called. Iris's prompt reacts to it.
@@ -434,7 +439,8 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       cueGapTimer: null,
       cueMaxTimer: null,
       cueMaxReached: false, //             the maximum wait ran out while Iris was talking: send the moment she stops
-      pendingHandover: null, //            set while waiting for Iris to finish a sentence (handOver)
+      pendingHandover: null, //            set from press 1 until Iris has handed over (startHandover)
+      onTechnicianJoined: null, //         runs once when the technician reaches the room (D39)
       handoverReplyTimer: null, //         waiting for Iris to be asked to hand over / to start her line (D33, D34)
       handoverTimer: null,
       handoverGraceTimer: null,
@@ -786,23 +792,20 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     if (kept.length) pumpCues(residentCallSid);
   }
 
-  // ---------------------------------------------------------------- handoff (D30, D33, D34)
+  // ---------------------------------------------------------------- handoff (D30, D33, D34, D39)
   //
-  // A technician has pressed 1 and is in the room. Iris is never told by a spoken cue: those
-  // cut her off, and her prompt answered "Technician here..." with skip_turn (D33). She is
-  // told in the reply to her own update_transfer call, which she makes after each answer from
-  // the caller and speaks right after:
+  // A technician has pressed 1. He waits in his own call ("One moment please", then silence),
+  // not in the room, so he never hears the caller or Iris before it is time. Joining the room
+  // first and being put on hold afterwards let their voices through for about a second (call
+  // 2026-11-30 15:45: Iris's "...oval or round handle on the" before "One moment please").
   //
-  //  - The first reply after press 1 (the technician is still joining) asks her to tell the
-  //    caller a technician is joining (JOINING_REPLY, D34).
-  //  - If she made no such call before the technician arrived, her next one asks her to hand
-  //    over in one sentence (HANDOVER_REPLY, D33); the technician comes off hold, still muted,
-  //    to hear it.
-  //
-  // The technician joins muted and waits on hold ("One moment please", then silence) while
-  // Iris talks. Once she has said her line and been quiet for HANDOVER_GRACE_MS, Iris is muted,
-  // the technician unmuted, and Iris alone hears "A technician has joined the call" (her cue to
-  // stay silent).
+  // Iris is never told by a spoken cue: those cut her off, and her prompt answered "Technician
+  // here..." with skip_turn (D33). She is told in the reply to her own update_transfer call,
+  // which she makes after each answer from the caller and speaks right after (JOINING_REPLY).
+  // That reply is also the moment the technician is moved into the room, muted, so he hears
+  // her hand over. Once she has said her line and been quiet for HANDOVER_GRACE_MS, Iris is
+  // muted, the technician unmuted, and Iris alone hears "A technician has joined the call"
+  // (her cue to stay silent).
   //
   // Fallback: no update_transfer call within HANDOVER_REPLY_WAIT_MS, or she does not start
   // talking within HANDOVER_WRAPUP_WAIT_MS of the reply. Once she is quiet, Iris is muted, the
@@ -811,28 +814,17 @@ function createApp({ config, client, registerCall, conversations = null, logger 
 
   const JOINING_REPLY = 'A technician has accepted and is joining the call in a few seconds, already briefed. Finish your point in a few words, then tell the caller in one short sentence that the technician is joining now, for example: "Good news, a technician is joining us now." Do not ask a new question.';
 
-  const HANDOVER_REPLY = 'The technician has joined, is listening, and already has the brief. Say one short sentence handing the caller over to the technician, for example: "The technician is with us now, I\'ll hand you over." Do not repeat the details and do not ask anything else.';
-
-  function handOver(residentCallSid, t) {
+  function startHandover(residentCallSid, t) {
     const resident = residentCalls.get(residentCallSid);
     if (!resident) return;
-    const techSid = t.winner !== null ? t.techs[t.winner].callSid : null;
+    const techSid = t.techs[t.winner].callSid;
     const irisSid = resident.agent.callSid;
     const irisTalking = () => Boolean(irisSid && resident.speaking.has(irisSid));
+    recordPeriod(residentCallSid, 'techHoldPeriods', true); // waiting outside the room
 
-    if (!irisSid || resident.agent.state !== 'in') {
-      // No Iris to hand over: straight in, and the whole room is told.
-      log('HANDOVER Iris is not in the room: technician unmuted, room told');
-      t.handoffBy = 'room announcement';
-      bringInTechnician(residentCallSid, techSid, { unhold: false });
-      endHold(t, 'technician joined');
-      announce(residentCallSid, 'joined');
-      return;
-    }
-
-    let phase = 'awaiting-reply'; // -> handing-over -> done, or -> fallback -> done
-    let spoke = Boolean(t.irisSpokeAfterJoinReply); // Iris started her line after being asked
-    let techOffHold = false;
+    let phase = 'awaiting-reply'; // -> (cueing ->) handing-over -> done, or -> fallback -> done
+    let spoke = false; // Iris started her line after being asked
+    let ignoreSpeechUntil = 0; // her speech while the wrap-up cue is still playing is not her handover
 
     const clearTimers = () => {
       clearTimeout(resident.handoverTimer);
@@ -841,6 +833,20 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       resident.handoverTimer = null;
       resident.handoverGraceTimer = null;
       resident.handoverReplyTimer = null;
+    };
+    // Iris is muted now and the technician can be heard. If he has not reached the room yet he
+    // is moved in unmuted, and the rest happens the moment he arrives.
+    const letTechnicianSpeak = (roomAnnouncement) => {
+      const done = () => {
+        if (resident.ended) return;
+        if (t.techJoinedMuted) bringInTechnician(residentCallSid, techSid);
+        endHold(t, 'technician joined');
+        if (roomAnnouncement) announce(residentCallSid, 'joined');
+        else if (resident.agent.state === 'in') cueAgent(residentCallSid, 'kind=joined', ANNOUNCEMENTS.joined); // Iris only
+      };
+      if (resident.present.has(techSid)) return done();
+      resident.onTechnicianJoined = done;
+      return joinTechnician(residentCallSid, t, { muted: false });
     };
     const complete = (why, { roomAnnouncement }) => {
       if (phase === 'done') return;
@@ -853,10 +859,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       t.handoffBy = roomAnnouncement ? 'room announcement' : 'iris';
       saveReport(t);
       setAgentMuted(residentCallSid, true, 'technician joined');
-      bringInTechnician(residentCallSid, techSid, { unhold: !techOffHold });
-      endHold(t, 'technician joined');
-      if (roomAnnouncement) announce(residentCallSid, 'joined');
-      else if (resident.agent.state === 'in') cueAgent(residentCallSid, 'kind=joined', ANNOUNCEMENTS.joined); // Iris only
+      letTechnicianSpeak(roomAnnouncement);
     };
     // Runs fn once Iris has been quiet for the grace period (never mid-sentence).
     const whenQuiet = (fn) => {
@@ -880,24 +883,49 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       }, ms);
     };
 
-    resident.pendingHandover = {
-      // From /tool/update-transfer: the reply that asks Iris to hand over (once).
-      takeReply() {
-        if (phase !== 'awaiting-reply') return null;
+    // No update_transfer call in time (on call 2026-11-30 15:45 she skipped it for three turns):
+    // ask her with a short cue instead. It is sent at a pause, never over her (D36), and the
+    // technician is moved into the room muted when it is sent, so he hears her answer it.
+    const askWithCue = () => {
+      if (phase !== 'awaiting-reply') return;
+      if (!config.handoverWrapUpCue) return fallback(`no update_transfer call within ${config.handoverReplyWaitMs / 1000}s`);
+      phase = 'cueing';
+      log(`HANDOVER no update_transfer call within ${config.handoverReplyWaitMs / 1000}s: asking Iris to wrap up with a cue (sent at a pause)`);
+      queueCue(residentCallSid, 'kind=wrapup', ANNOUNCEMENTS.wrapup, (sent) => {
+        if (phase !== 'cueing') return;
+        if (!sent) return fallback('the wrap-up cue could not be sent');
         phase = 'handing-over';
-        timing(t, 'handoff_reply_sent');
-        log('HANDOVER Iris asked (update_transfer reply) to hand over; technician off hold, still muted');
-        techOffHold = true;
-        bringInTechnician(residentCallSid, techSid, { unhold: true, unmute: false });
+        const allowance = Number(config.handoverCueAllowanceMs) || 0;
+        ignoreSpeechUntil = Date.now() + allowance;
+        t.joinReplyAt = Date.now();
+        timing(t, 'handoff_wrapup_cue_sent');
+        log('HANDOVER wrap-up cue sent to Iris; the technician joins the room muted');
+        joinTechnician(residentCallSid, t, { muted: true });
+        waitForIrisToSpeak(allowance + config.handoverWrapUpWaitMs);
+      });
+    };
+
+    resident.pendingHandover = {
+      // From /tool/update-transfer: the reply that asks Iris to tell the caller (once). The
+      // technician is moved into the room, muted, so he hears her do it.
+      takeReply() {
+        if (phase !== 'awaiting-reply' && phase !== 'cueing') return null;
+        // The cue was still waiting for a pause: her own call came first, so it is not needed.
+        if (phase === 'cueing') dropCues(residentCallSid, 'Iris called update_transfer first', (cue) => !cue.query.startsWith('kind=wrapup'));
+        phase = 'handing-over';
+        t.joinReplyAt = Date.now();
+        timing(t, 'handoff_join_reply_sent');
+        log('HANDOVER technician accepted: Iris asked (update_transfer reply) to tell the caller the technician is joining; the technician joins the room muted');
+        joinTechnician(residentCallSid, t, { muted: true });
         waitForIrisToSpeak(config.handoverWrapUpWaitMs);
-        return HANDOVER_REPLY;
+        return JOINING_REPLY;
       },
       // From /conference/status: Iris's speech events.
       irisSpeech(started) {
         if (started) {
           clearTimeout(resident.handoverGraceTimer);
           resident.handoverGraceTimer = null;
-          if (phase === 'handing-over' && !spoke) {
+          if (phase === 'handing-over' && !spoke && Date.now() >= ignoreSpeechUntil) {
             spoke = true;
             timing(t, 'handoff_iris_speaking');
           }
@@ -911,68 +939,73 @@ function createApp({ config, client, registerCall, conversations = null, logger 
         phase = 'done';
         clearTimers();
         resident.pendingHandover = null;
+        resident.onTechnicianJoined = null;
         log(`HANDOVER cancelled: ${why}`);
       },
     };
 
-    if (techSid) holdTechnician(residentCallSid, techSid);
-    if (t.joinReplyAt) {
-      // Already told, in the reply right after press 1 (D34): she is saying it or has said it.
-      phase = 'handing-over';
-      log(`HANDOVER technician on hold; Iris ${spoke ? 'has told' : 'is about to tell'} the caller the technician is joining`);
-      if (spoke) {
-        if (!irisTalking()) whenQuiet(() => complete('Iris told the caller', { roomAnnouncement: false }));
-      } else {
-        waitForIrisToSpeak(Math.max(0, config.handoverWrapUpWaitMs - (Date.now() - t.joinReplyAt)));
-      }
-    } else {
-      log('HANDOVER technician on hold; Iris hands over in her next update_transfer reply');
-      resident.handoverReplyTimer = setTimeout(() => fallback(`no update_transfer call within ${config.handoverReplyWaitMs / 1000}s`), config.handoverReplyWaitMs);
-    }
+    log(`HANDOVER technician waits outside the room; Iris tells the caller in her next update_transfer reply (up to ${config.handoverReplyWaitMs / 1000}s)`);
+    resident.handoverReplyTimer = setTimeout(askWithCue, config.handoverReplyWaitMs);
     resident.handoverTimer = setTimeout(() => {
       log(`WARN HANDOVER not finished after ${config.handoverMaxWaitMs / 1000}s; bringing the technician in now`);
       complete('waited the maximum time', { roomAnnouncement: true });
     }, config.handoverMaxWaitMs);
   }
 
-  // The technician waits on hold while Iris finishes (D30): they hear "One moment please",
-  // then silence, and the room does not hear them.
-  function holdTechnician(residentCallSid, techSid) {
+  // Moves the waiting technician from his own call into the room (D39): Twilio is told to fetch
+  // new TwiML for his call. Once only. muted: he joins muted to hear Iris, or unmuted when
+  // there is nothing left to wait for.
+  function joinTechnician(residentCallSid, t, { muted }) {
+    if (t.techJoinRequested) return Promise.resolve();
+    t.techJoinRequested = true;
+    t.techJoinedMuted = muted;
     const resident = residentCalls.get(residentCallSid);
+    const techSid = t.techs[t.winner].callSid;
     return inOrder(resident, async () => {
+      if (resident.ended || t.status !== 'bridging') return;
       try {
-        await client.conferences(resident.conferenceSid).participants(techSid)
-          .update({ hold: true, holdUrl: `${base}/conference/tech-hold`, holdMethod: 'POST' });
-        log(`HOLD technician call=${techSid} on hold while Iris finishes`);
-        recordPeriod(residentCallSid, 'techHoldPeriods', true);
+        await client.calls(techSid).update({
+          url: `${base}/tech/join?resident=${residentCallSid}&tech=${t.winner}&muted=${muted ? 1 : 0}`,
+          method: 'POST',
+        });
+        log(`JOIN technician call=${techSid} moving into the room ${muted ? 'muted, to hear Iris tell the caller' : 'unmuted'}`);
       } catch (err) {
-        log(`ERROR could not put the technician on hold call=${techSid}: ${twilioError(err)}`);
+        log(`ERROR could not move the technician into the room call=${techSid}: ${twilioError(err)}`);
+        if (t.status === 'bridging') noTechnician(t);
       }
     });
   }
 
-  // unhold: take the technician off hold (they hear the room); unmute: they can be heard.
-  function bringInTechnician(residentCallSid, techSid, { unhold, unmute = true }) {
+  // The technician in the room can be heard (they joined muted to hear Iris).
+  function bringInTechnician(residentCallSid, techSid) {
     const resident = residentCalls.get(residentCallSid);
     if (!techSid) return Promise.resolve();
-    const options = { ...(unhold ? { hold: false } : {}), ...(unmute ? { muted: false } : {}) };
     return inOrder(resident, async () => {
       if (resident.ended || !resident.present.has(techSid)) return;
       try {
-        await client.conferences(resident.conferenceSid).participants(techSid).update(options);
-        log(`HOLD technician call=${techSid}${unhold ? ' off hold' : ''}${unhold && unmute ? ' and' : ''}${unmute ? ' unmuted: connected to the resident' : ', still muted: hears Iris introduce them'}`);
-        if (unhold) recordPeriod(residentCallSid, 'techHoldPeriods', false);
+        await client.conferences(resident.conferenceSid).participants(techSid).update({ muted: false });
+        log(`TECHNICIAN call=${techSid} unmuted: connected to the resident`);
       } catch (err) {
-        log(`ERROR could not bring in the technician call=${techSid}: ${twilioError(err)}`);
+        log(`ERROR could not unmute the technician call=${techSid}: ${twilioError(err)}`);
       }
     });
   }
 
-  app.post('/conference/tech-hold', twilioHook, (req, res) => {
+  // Where the technician waits, in his own call, until it is time to move him into the room.
+  app.post('/tech/waiting', twilioHook, (req, res) => {
+    const ctx = techContext(req);
+    if (!ctx || ctx.t.status !== 'bridging' || ctx.t.winner !== ctx.i) return sayAndHangup(res, 'This request is no longer active. Goodbye.');
     const vr = new VoiceResponse();
-    speak(vr, 'One moment please.');
     vr.pause({ length: 30 });
+    vr.redirect({ method: 'POST' }, `${base}/tech/waiting?resident=${ctx.t.residentCallSid}&tech=${ctx.i}`);
     sendTwiml(res, vr);
+  });
+
+  // Twilio fetches this when joinTechnician moves the technician into the room.
+  app.post('/tech/join', twilioHook, (req, res) => {
+    const ctx = techContext(req);
+    if (!ctx || ctx.t.status !== 'bridging' || ctx.t.winner !== ctx.i) return sayAndHangup(res, 'This request is no longer active. Goodbye.');
+    sendTwiml(res, conferenceTwiml(ctx.t.residentCallSid, { endConferenceOnExit: false, muted: req.query.muted === '1' }));
   });
 
   // Technician i did not take the call and technician i+1 is about to be called.
@@ -1188,6 +1221,11 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     finish(t, 'no technician', t.timings.all_failed);
 
     const resident = residentCalls.get(t.residentCallSid);
+    if (resident) {
+      // A technician who pressed 1 but never reached the room: nothing left to hand over.
+      if (resident.pendingHandover) resident.pendingHandover.cancel('no technician');
+      resident.onTechnicianJoined = null;
+    }
     if (!resident || resident.ended) return;
     const { agent } = resident;
     if (agent.state === 'in' && agent.callSid) {
@@ -1234,6 +1272,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     clearTimeout(resident.handoverGraceTimer);
     clearTimeout(resident.handoverReplyTimer);
     resident.pendingHandover = null;
+    resident.onTechnicianJoined = null;
     log(`RESIDENT gone resident=${residentCallSid} (${why})`);
     scheduleTranscript(residentCallSid);
 
@@ -1374,7 +1413,7 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       holdTimer: null, //      pending "music on" (see scheduleHold)
       holdPeriods: [], //      [{ from, to }] resident on hold music
       mutePeriods: [], //      [{ from, to }] Iris muted
-      techHoldPeriods: [], //  [{ from, to }] technician on hold while Iris finished (D30)
+      techHoldPeriods: [], //  [{ from, to }] technician waiting outside the room until Iris was ready (D30, D39)
       residentUpdates: [], //  [{ tech, at }] "technician N did not pick up" cues sent to Iris
       messages: [], //         [{ text, at }] messages Iris took with the take_message tool
       progress: null, //       latest troubleshooting progress (update_transfer), used in the brief
@@ -1453,20 +1492,15 @@ function createApp({ config, client, registerCall, conversations = null, logger 
       t.progressUpdates.push({ text, at: Date.now(), used: false });
       saveReport(t);
       log(`PROGRESS resident=${callSid} (after the search, not briefed): ${JSON.stringify(text)}`);
-      // A technician accepted and is joining (or has joined): Iris wraps up instead of
+      // A technician accepted and is waiting to join (or has joined): Iris wraps up instead of
       // starting a new question that would be cut off at the handover (D27).
       const joining = t.status === 'bridging' || t.status === 'connected';
       const resident = residentCalls.get(callSid);
-      let handover = t.status === 'connected' && resident && resident.pendingHandover ? resident.pendingHandover.takeReply() : null;
-      // The first reply after the technician pressed 1 (they join a few seconds later): Iris
-      // tells the caller herself. On call CA73ec…5b8a the old "finish your point" reply left
-      // her silent and the handover fell back to Twilio's announcement (D34).
-      if (!handover && t.status === 'bridging' && !t.joinReplyAt) {
-        t.joinReplyAt = Date.now();
-        timing(t, 'handoff_join_reply_sent');
-        log('HANDOVER technician accepted: Iris asked (update_transfer reply) to tell the caller the technician is joining');
-        handover = JOINING_REPLY;
-      }
+      // The first reply after the technician pressed 1: Iris tells the caller herself, and the
+      // technician is moved into the room to hear it (D34, D39). On call CA73ec…5b8a the old
+      // "finish your point" reply left her silent and the handover fell back to Twilio's
+      // announcement.
+      const handover = t.status === 'bridging' && resident && resident.pendingHandover ? resident.pendingHandover.takeReply() : null;
       const message = handover || (joining
         ? 'A technician has accepted and is joining the call now. Finish your current point in a few words and do not ask a new question or start a new topic.'
         : 'Noted. The search is already over, so carry on with the caller.');
@@ -1628,20 +1662,38 @@ function createApp({ config, client, registerCall, conversations = null, logger 
     // they join, so they always arrive with the latest context (D26).
     // 1 can only be pressed after the whole brief has been said (D32), so only progress newer
     // than the brief is read now.
-    let say = TECH_ANNOUNCEMENT;
+    let update = '';
     if (t.progress && !(tech.briefing || '').includes(t.progress)) {
       const latest = /[.!?]$/.test(t.progress) ? t.progress : `${t.progress}.`;
-      say = `Update: ${latest} ${TECH_ANNOUNCEMENT}`;
+      update = `Update: ${latest} `;
       tech.acceptUpdate = latest;
       log(`BRIEF tech#${i} update on accepting: "${latest}"`);
       saveReport(t);
     }
 
-    // The technician joins the room where the resident and Iris already are. Nobody is
-    // moved, so Iris stays. The technician leaving does not end the call for the others.
-    // They join muted, so they cannot talk over Iris before the handover puts them on hold
-    // (D30); the handover unmutes them once she has finished.
-    sendTwiml(res, conferenceTwiml(t.residentCallSid, { say, endConferenceOnExit: false, muted: true }));
+    // With Iris in the room the technician waits in his own call, and is moved into the room
+    // only when Iris is ready to hand over (D39). Joining the room first and being held
+    // afterwards let Iris's and the caller's voice through for about a second.
+    const irisHere = resident.agent.state === 'in' && Boolean(resident.agent.callSid);
+    if (irisHere) {
+      const vr = new VoiceResponse();
+      speak(vr, `${update}${TECH_WAIT_LINE}`);
+      vr.redirect({ method: 'POST' }, `${base}/tech/waiting?resident=${t.residentCallSid}&tech=${i}`);
+      sendTwiml(res, vr);
+      return startHandover(t.residentCallSid, t);
+    }
+
+    // No Iris in the room: straight in and unmuted, and the room hears the announcement once
+    // he is there. The technician leaving does not end the call for the others.
+    log('HANDOVER Iris is not in the room: technician joins unmuted, room told');
+    t.techJoinRequested = true;
+    t.techJoinedMuted = false;
+    t.handoffBy = 'room announcement';
+    resident.onTechnicianJoined = () => {
+      endHold(t, 'technician joined');
+      announce(t.residentCallSid, 'joined');
+    };
+    sendTwiml(res, conferenceTwiml(t.residentCallSid, { say: `${update}${TECH_ANNOUNCEMENT}`, endConferenceOnExit: false }));
   });
 
   // Status callbacks for technician calls: ringing, answered, and how the call ended.
@@ -1741,18 +1793,17 @@ function createApp({ config, client, registerCall, conversations = null, logger 
         t.timings.technician_joined = timing(t, 'technician_joined', `conference=${body.ConferenceSid}`);
         logTimingSummary(t);
         finish(t, 'connected', t.timings.technician_joined);
-        handOver(residentCallSid, t);
+        recordPeriod(residentCallSid, 'techHoldPeriods', false); // no longer waiting outside the room
+        const afterJoin = resident.onTechnicianJoined;
+        resident.onTechnicianJoined = null;
+        if (afterJoin) afterJoin();
       }
     } else if (event === 'participant-speech-start' || event === 'participant-speech-stop') {
       // Who is talking, so cues to Iris can wait for a pause (see queueCue).
       if (event === 'participant-speech-start') resident.speaking.add(body.CallSid);
       else resident.speaking.delete(body.CallSid);
       // A handoff in progress follows Iris's speech: each step waits until she has been
-      // quiet for the grace period, and waits again if she carries on (see handOver, D30, D32).
-      // Iris started talking after being told the technician is joining: that is her handover (D34).
-      if (event === 'participant-speech-start' && body.CallSid === resident.agent.callSid && t && t.joinReplyAt && !t.irisSpokeAfterJoinReply) {
-        t.irisSpokeAfterJoinReply = true;
-      }
+      // quiet for the grace period, and waits again if she carries on (see startHandover, D30, D32).
       if (body.CallSid === resident.agent.callSid && resident.pendingHandover) {
         resident.pendingHandover.irisSpeech(event === 'participant-speech-start');
       }

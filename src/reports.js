@@ -74,7 +74,7 @@ function buildReport(t) {
     agent_muted_at: firstFrom(t.mutePeriods),
     agent_unmuted_at: lastTo(t.mutePeriods),
     agent_mute_periods: periods(t.mutePeriods),
-    // The technician on hold while Iris finished her sentence (D30): proof she was not cut off.
+    // The technician waiting in his own call, outside the room, until Iris was ready (D30, D39).
     technician_hold_periods: periods(t.techHoldPeriods || []),
     // 'iris': Iris handed over in her own words and 'A technician has joined the call' went to
     // her leg only (D32). 'room announcement': the whole room heard it (no Iris, or older calls).
@@ -390,7 +390,7 @@ function renderTranscript(r) {
   //  - the room announcement "A technician has joined the call." in Twilio's voice
   // Speech recognition may write numbers as words and may merge the caller's own words
   // into the same line, so the match is loose and any extra words are flagged.
-  const CUE_TO_IRIS = /technician \w+ did not pick up\.?(\s*calling technician \w+ now\.?)?|no technician is available right now\.?|the technician has left the call\.?(\s*please speak to the caller again\.?)?|technician here\.?(\s*hand over in one sentence\.?)?/i;
+  const CUE_TO_IRIS = /technician \w+ did not pick up\.?(\s*calling technician \w+ now\.?)?|no technician is available right now\.?|the technician has left the call\.?(\s*please speak to the caller again\.?)?|technician here\.?(\s*hand over in one sentence\.?)?|wrap up now\.?/i;
   const ROOM_ANNOUNCEMENT = /a technician has joined the call\.?/i;
   const extraWords = (text, re) => /[a-z]/i.test(text.replace(re, ''));
   const serverLine = (row) => {
@@ -446,7 +446,7 @@ ${body.join('\n')}
 // Server lines that can show up in a live transcript. The room announcement is heard by
 // everyone; the cues are played to Iris's leg only.
 const ROOM_JOINED_LINE = /a technician has joined the call/i;
-const CUE_TO_IRIS_LINE = /technician \w+ did not pick up|no technician is available right now|the technician has left the call|technician here\.? hand over/i;
+const CUE_TO_IRIS_LINE = /technician \w+ did not pick up|no technician is available right now|the technician has left the call|technician here\.? hand over|wrap up now/i;
 
 const recordingRank = (rec) => ({ room: 0, resident: 1, technician: 2 })[rec.kind] ?? 3;
 
